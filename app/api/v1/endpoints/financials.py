@@ -296,44 +296,69 @@ async def process_withdrawal(
         if not withdrawal.external_payout_idempotency_key:
             withdrawal.external_payout_idempotency_key = payout_key
 
-        # Connect Paystack Transfers API when configured
-        if settings.PAYSTACK_SECRET_KEY and not settings.PAYSTACK_SECRET_KEY.startswith("sk_live_placeholder") and not settings.PAYSTACK_SECRET_KEY.startswith("sk_test_placeholder"):
+        # ── Paystack Transfers: create recipient + initiate transfer ──
+        if settings.PAYSTACK_SECRET_KEY:
+            from app.services.paystack_transfer_service import (
+                PaystackTransferService,
+                PaystackTransferError,
+            )
             try:
-                import re
                 user_res = await db.execute(select(Wallet).where(Wallet.user_id == withdrawal.user_id))
                 u_wallet = user_res.scalars().first()
-                currency = getattr(u_wallet, "currency", "USD") if u_wallet else "USD"
-
-                # Subunit amount strictly in smallest unit (kobo/cents) with no decimals
+                currency = getattr(u_wallet, "currency", "NGN") if u_wallet else "NGN"
                 amount_subunits = to_subunits(withdrawal.amount, currency=currency)
-                recipient_code = "RCP_corporate_withdrawal"
-                bank_info_str = str(withdrawal.bank_info or "")
 
-                if bank_info_str.startswith("RCP_"):
-                    recipient_code = bank_info_str
-                elif "RCP_" in bank_info_str:
-                    match = re.search(r"RCP_[a-zA-Z0-9]+", bank_info_str)
-                    if match:
-                        recipient_code = match.group(0)
+                # Look up the staff member's name for the recipient
+                staff_res = await db.execute(select(User).where(User.id == withdrawal.user_id))
+                staff_user = staff_res.scalars().first()
+                staff_name = staff_user.full_name if staff_user else f"Staff #{withdrawal.user_id}"
 
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    paystack_res = await client.post(
-                        "https://api.paystack.co/transfer",
-                        headers={
-                            "Authorization": f"Bearer {settings.PAYSTACK_SECRET_KEY}",
-                            "Content-Type": "application/json",
-                        },
-                        json={
-                            "source": "balance",
-                            "amount": amount_subunits,
-                            "recipient": recipient_code,
-                            "reason": f"TitanCode payout #{withdrawal.id}",
-                            "reference": withdrawal.external_payout_idempotency_key,
-                        },
-                    )
-                    logger.info("Paystack transfer initiated", extra={"status": paystack_res.status_code, "withdrawal_id": withdrawal.id, "recipient": recipient_code, "amount_subunits": amount_subunits})
+                svc = PaystackTransferService(secret_key=settings.PAYSTACK_SECRET_KEY)
+
+                # Resolve or create a Paystack transfer recipient from stored bank_info
+                recipient_code = await svc.get_or_create_recipient_from_bank_info(
+                    bank_info=str(withdrawal.bank_info or ""),
+                    staff_name=staff_name,
+                    currency=currency,
+                )
+
+                # Initiate the actual transfer
+                transfer_data = await svc.initiate_transfer(
+                    amount_subunits=amount_subunits,
+                    recipient_code=recipient_code,
+                    reference=withdrawal.external_payout_idempotency_key,
+                    reason=f"TitanCode payout #{withdrawal.id} — {staff_name}",
+                    currency=currency,
+                )
+                logger.info(
+                    "Paystack transfer initiated for withdrawal %d: code=%s status=%s",
+                    withdrawal.id,
+                    transfer_data.get("transfer_code"),
+                    transfer_data.get("status"),
+                )
+                # Store the Paystack transfer_code for webhook reconciliation
+                if transfer_data.get("transfer_code"):
+                    withdrawal.external_payout_idempotency_key = transfer_data["transfer_code"]
+
+            except PaystackTransferError as exc:
+                logger.error(
+                    "Paystack transfer failed for withdrawal %d: %s",
+                    withdrawal.id, exc,
+                    extra={"raw": exc.raw},
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Payment gateway error: {exc}. Withdrawal not processed.",
+                )
             except Exception as exc:
-                logger.warning("Paystack transfer request error", extra={"error": str(exc), "withdrawal_id": withdrawal.id})
+                logger.warning(
+                    "Unexpected Paystack error for withdrawal %d: %s",
+                    withdrawal.id, exc,
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail="Payment gateway unavailable. Try again shortly.",
+                )
 
     # Idempotent replay: avoid repeated side effects (refunds/notifications/email).
     if target_status == current_status:

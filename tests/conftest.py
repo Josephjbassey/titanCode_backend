@@ -25,6 +25,21 @@ os.environ.setdefault("SECRET_KEY", "test_secret_key_for_ci_only")
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///./titancode_test.db")
 os.environ.setdefault("FIRST_SUPERUSER_PASSWORD", "TestAdminPass123!")
 
+# ── passlib + bcrypt 4.x/5.x compatibility patch ─────────────────────
+# passlib 1.7.4's detect_wrap_bug() tries to hash a 73-byte string to self-test
+# bcrypt's 72-byte truncation behaviour.  bcrypt ≥ 4.0 raises ValueError instead
+# of silently truncating, which breaks that self-test.  The patch skips the
+# self-test so passlib initialises correctly with modern bcrypt.
+try:
+    import passlib.handlers.bcrypt as _passlib_bcrypt
+
+    def _patched_detect_wrap_bug(self):
+        pass
+
+    _passlib_bcrypt._BcryptBackend.detect_wrap_bug = _patched_detect_wrap_bug  # type: ignore[attr-defined]
+except Exception:
+    pass
+
 from app.core.config import settings
 from app.core.celery_app import celery_app
 from app.db.database import get_db
@@ -62,6 +77,22 @@ TestSessionLocal = async_sessionmaker(
 )
 
 
+# ── Create tables once per session ────────────────────────────────────
+from app.db.models import Base
+import asyncio as _asyncio
+
+
+@pytest.fixture(scope="session", autouse=True)
+def create_test_tables():
+    """Create all database tables synchronously before the test session begins."""
+    async def _create():
+        async with test_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+    _asyncio.get_event_loop().run_until_complete(_create()) if _asyncio.get_event_loop().is_running() else _asyncio.run(_create())
+    yield
+
+
 # ── Override the database dependency ───────────────────────────────────
 async def override_get_db():
     """Provide a test database session to endpoints."""
@@ -92,15 +123,42 @@ async def db_session():
         yield session
 
 
+_TEST_ADMIN_EMAIL = "ci_admin@titancode.test"
+_TEST_ADMIN_PASSWORD = "TestAdminPass123!"
+
+
 @pytest_asyncio.fixture
 async def admin_token_headers(client: AsyncClient):
-    """Provide headers with a valid admin JWT token."""
+    """Provide headers with a valid admin JWT token.
+    
+    Seeds a dedicated test admin user (not the production superuser)
+    so the fixture works regardless of what FIRST_SUPERUSER_PASSWORD is set to.
+    """
+    import bcrypt as _bcrypt
+    pw_hash = _bcrypt.hashpw(_TEST_ADMIN_PASSWORD.encode(), _bcrypt.gensalt()).decode()
+
+    async with TestSessionLocal() as session:
+        existing = (await session.execute(
+            select(User).where(User.email == _TEST_ADMIN_EMAIL)
+        )).scalars().first()
+        if not existing:
+            admin = User(
+                full_name="CI Test Admin",
+                email=_TEST_ADMIN_EMAIL,
+                password_hash=pw_hash,
+                role="CEO",
+                status="approved",
+            )
+            session.add(admin)
+            await session.commit()
+
     response = await client.post("/api/v1/auth/login", data={
-        "username": settings.FIRST_SUPERUSER,
-        "password": settings.FIRST_SUPERUSER_PASSWORD,
+        "username": _TEST_ADMIN_EMAIL,
+        "password": _TEST_ADMIN_PASSWORD,
     })
-    token = response.json()["access_token"]
-    return {"Authorization": f"Bearer {token}"}
+    data = response.json()
+    assert "access_token" in data, f"CI admin login failed: {data}"
+    return {"Authorization": f"Bearer {data['access_token']}"}
 
 
 @pytest_asyncio.fixture

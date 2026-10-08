@@ -15,7 +15,7 @@ from app.core.rate_limiter import limiter
 from app.schemas.webhooks import (
     PaystackWebhookEnvelope,
     FlutterwaveWebhookEnvelope,
-    SumsubWebhookEnvelope,
+    DiditWebhookEnvelope,
     StripeWebhookEnvelope,
 )
 from app.services.webhook_service import WebhookService, WebhookValidationError, WebhookProcessingError
@@ -39,7 +39,7 @@ def _warn_missing_secrets() -> None:
         "PAYSTACK_SECRET_KEY": settings.PAYSTACK_SECRET_KEY,
         "FLUTTERWAVE_WEBHOOK_SECRET": settings.FLUTTERWAVE_WEBHOOK_SECRET,
         "STRIPE_WEBHOOK_SECRET": settings.STRIPE_WEBHOOK_SECRET,
-        "SUMSUB_SECRET_KEY": settings.SUMSUB_SECRET_KEY,
+        "DIDIT_WEBHOOK_SECRET": settings.DIDIT_WEBHOOK_SECRET,
     }
     for name, value in checks.items():
         if not value:
@@ -193,9 +193,9 @@ async def flutterwave_webhook(
 
     # Flutterwave supports both simple secret hash header comparison and HMAC-SHA256
     expected_hmac = hmac.new(expected_secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
-    if not signature or (signature != expected_secret and not hmac.compare_digest(signature, expected_hmac)):
+    if not signature or not hmac.compare_digest(signature, expected_hmac):
         logger.warning("Rejected flutterwave webhook: invalid signature")
-        raise HTTPException(status_code=401, detail="Invalid signature")
+        raise HTTPException(status_code=401, detail="Invalid Flutterwave webhook signature")
 
     event_id = x_flutterwave_event_id or hashlib.sha256(payload).hexdigest()[:32]
     payload_hash = hashlib.sha256(payload).hexdigest()
@@ -283,57 +283,67 @@ async def flutterwave_webhook(
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# SUMSUB KYC IDENTITY VERIFICATION WEBHOOK
+# DIDIT KYC IDENTITY VERIFICATION WEBHOOK
 # ═══════════════════════════════════════════════════════════════════════
-@router.post("/sumsub")
+@router.post("/kyc")
 @limiter.limit("30/minute")
-async def sumsub_webhook(
+async def didit_kyc_webhook(
     request: Request,
-    x_payload_digest: str = Header(None),
-    x_payload_digest_alg: str = Header("HMAC_SHA256_HEX"),
+    x_didit_signature: str = Header(None),
     db_session: AsyncSession = Depends(get_db),
 ):
     """
-    Receives automated KYC applicant review events from Sumsub:
-    - applicantReviewed (GREEN = approved, RED = rejected)
-    - applicantPending
-    - applicantCreated
+    Receives KYC session status events from Didit:
+    - status: "Approved"     → user identity verified
+    - status: "Declined"     → user identity rejected
+    - status: "In Progress"  → verification underway
+    vendor_data carries the user_id we passed at session creation.
     """
-    secret = settings.SUMSUB_WEBHOOK_SECRET or settings.SUMSUB_SECRET_KEY or ""
+    secret = settings.DIDIT_WEBHOOK_SECRET or ""
     payload = await request.body()
 
-    if secret and x_payload_digest:
-        # Sumsub signature is HMAC-SHA256 (or HMAC-SHA1/SHA512 based on header)
-        digest_maker = hashlib.sha256 if "256" in x_payload_digest_alg else hashlib.sha512
-        expected_digest = hmac.new(secret.encode("utf-8"), payload, digest_maker).hexdigest()
-        if not hmac.compare_digest(expected_digest, x_payload_digest):
-            logger.warning("Rejected Sumsub webhook: invalid HMAC signature")
-            raise HTTPException(status_code=400, detail="Invalid Sumsub signature")
+    if secret and x_didit_signature:
+        # Didit signs with HMAC-SHA256
+        expected = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, x_didit_signature):
+            logger.warning("Rejected Didit KYC webhook: invalid HMAC signature")
+            raise HTTPException(status_code=400, detail="Invalid signature")
 
     try:
-        event = SumsubWebhookEnvelope.model_validate_json(payload)
+        event = DiditWebhookEnvelope.model_validate_json(payload)
     except ValidationError:
-        raise HTTPException(status_code=400, detail="Invalid Sumsub payload")
+        raise HTTPException(status_code=400, detail="Invalid KYC webhook payload")
 
-    event_id = hashlib.sha256(payload).hexdigest()[:32]
-    payload_hash = hashlib.sha256(payload).hexdigest()
+    user_id_str = event.vendor_data
+    session_id = event.session_id
+    raw_status = (event.status or "").lower()   # "approved" | "declined" | "in progress"
 
-    review_result = event.reviewResult or {}
-    review_answer = review_result.get("reviewAnswer")  # "GREEN" or "RED"
-    review_status = event.reviewStatus or "pending"
+    if user_id_str and session_id:
+        from sqlalchemy.future import select as sa_select
+        from app.db.models import User
+        import datetime
 
-    await WebhookService.process_sumsub_kyc_event(
-        db=db_session,
-        event_id=event_id,
-        applicant_id=event.applicantId or "unknown",
-        external_user_id=event.externalUserId,
-        review_status=review_status,
-        review_answer=review_answer,
-        payload_hash=payload_hash,
-        details=review_result,
-    )
+        try:
+            user_id = int(user_id_str)
+        except (ValueError, TypeError):
+            logger.warning("Didit KYC webhook: unresolvable vendor_data=%s", user_id_str)
+            return {"status": "ok"}
 
-    return {"status": "success"}
+        result = await db_session.execute(sa_select(User).where(User.id == user_id))
+        user = result.scalars().first()
+        if user:
+            user.kyc_session_id = session_id
+            if raw_status == "approved":
+                user.kyc_status = "approved"
+                user.kyc_verified_at = datetime.datetime.utcnow()
+            elif raw_status == "declined":
+                user.kyc_status = "declined"
+            elif raw_status in ("in progress", "in_progress"):
+                user.kyc_status = "pending"
+            await db_session.commit()
+            logger.info("KYC status updated: user_id=%s status=%s", user_id, raw_status)
+
+    return {"status": "ok"}
 
 
 # ═══════════════════════════════════════════════════════════════════════
