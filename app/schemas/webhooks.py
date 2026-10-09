@@ -14,14 +14,14 @@ class FlutterwaveWebhookEnvelope(BaseModel):
     data: dict[str, Any]
 
 
-class SumsubWebhookEnvelope(BaseModel):
+class DiditWebhookEnvelope(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    type: str
-    applicantId: Optional[str] = None
-    externalUserId: Optional[str] = None
-    reviewResult: Optional[dict[str, Any]] = None
-    reviewStatus: Optional[str] = None
-    createdAtMs: Optional[int] = None
+    # Didit sends a top-level "status" and a "session_id" on every event
+    session_id: Optional[str] = None
+    status: Optional[str] = None          # "Approved" | "Declined" | "Not Started" | "In Progress"
+    vendor_data: Optional[str] = None     # The external_user_id we passed when creating the session
+    created_at: Optional[str] = None
+    decision: Optional[dict[str, Any]] = None
 
 
 class StripeWebhookEnvelope(BaseModel):

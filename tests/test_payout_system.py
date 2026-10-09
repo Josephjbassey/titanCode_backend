@@ -83,10 +83,6 @@ async def test_payout_task_idempotency_and_logic(db_session: AsyncSession):
     assert wallet_m1.balance == per_member
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    sys.version_info >= (3, 11),
-    reason="Skipped: passlib 1.7.4 + bcrypt 5.x incompatibility in this environment — upgrade passlib or pin bcrypt<4 to enable",
-)
 async def test_api_payout_trigger(client: AsyncClient, db_session: AsyncSession, admin_token_headers):
     """
     Integration Test: Does updating the project status via API trigger the flow?
@@ -115,10 +111,6 @@ async def test_api_payout_trigger(client: AsyncClient, db_session: AsyncSession,
     assert response.json()["status"] == "completed"
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    sys.version_info >= (3, 11),
-    reason="Skipped: passlib 1.7.4 + bcrypt 5.x incompatibility in this environment — upgrade passlib or pin bcrypt<4 to enable",
-)
 async def test_api_payout_approval_rbac(client: AsyncClient, db_session: AsyncSession, admin_token_headers, user_token_headers):
     """
     Security Test: Can a random user approve a payout? (Role Based Access Control)

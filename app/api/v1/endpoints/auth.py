@@ -48,42 +48,24 @@ from app.core.domain_enums import ApprovalStatus, UserRole
 from redis.asyncio import Redis
 
 # ---------------------------------------------------------------------------
-# Redis-backed OTP store with in-memory fallback:
+# Redis-backed OTP store
 # ---------------------------------------------------------------------------
-_redis_client: Redis | None = None
-_otp_store: dict[str, tuple[str, datetime]] = {}
-
-def _get_redis() -> Redis:
-    global _redis_client
-    if _redis_client is None:
-        _redis_client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
-    return _redis_client
-
 async def _save_otp(email: str, code: str, expire_seconds: int = 600) -> None:
+    r = Redis.from_url(settings.REDIS_URL, decode_responses=True)
     try:
-        r = _get_redis()
         await r.setex(f"otp:{email}", expire_seconds, code)
-        return
-    except Exception:
-        pass
-    expires_at = datetime.now(timezone.utc) + timedelta(seconds=expire_seconds)
-    _otp_store[email] = (code, expires_at)
+    finally:
+        await r.aclose()
 
 async def _get_and_delete_otp(email: str) -> str | None:
+    r = Redis.from_url(settings.REDIS_URL, decode_responses=True)
     try:
-        r = _get_redis()
         val = await r.get(f"otp:{email}")
         if val:
             await r.delete(f"otp:{email}")
-            return val
-    except Exception:
-        pass
-    entry = _otp_store.pop(email, None)
-    if entry:
-        code, expires_at = entry
-        if datetime.now(timezone.utc) <= expires_at:
-            return code
-    return None
+        return val
+    finally:
+        await r.aclose()
 
 # ---------------------------------------------------------------------------
 # Request/response bodies for the forgot-password flow
@@ -187,6 +169,15 @@ async def get_current_user(
         token_data = TokenPayload(**payload)
     except InvalidTokenError:
         raise credentials_exception
+
+    # Check if the token has been revoked (e.g. via logout)
+    jti = payload.get("jti")
+    if jti and await security.is_token_revoked(jti):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has been revoked",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     # Look up the user in the database by their ID from the token
     stmt = select(User).where(User.id == int(token_data.sub))
@@ -479,8 +470,8 @@ async def google_auth(
 
     if not settings.GOOGLE_CLIENT_ID:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Google OAuth is not configured on this server.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Google OAuth not configured.",
         )
 
     # Verify the Google ID token
@@ -540,27 +531,34 @@ async def google_auth(
 # ═══════════════════════════════════════════════════════════════════════
 # ENDPOINT: Refresh an expired access token
 # ═══════════════════════════════════════════════════════════════════════
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
 @router.post("/refresh", response_model=Token)
-async def refresh_token(refresh_token: str, db: AsyncSession = Depends(get_db)) -> Any:
+@limiter.limit("30/minute")
+async def refresh_token(request: Request, body: RefreshRequest, db: AsyncSession = Depends(get_db)) -> Any:
     """
-    Exchange a valid refresh token for a new access token.
+    Exchange a valid refresh token for a new access + refresh token pair.
 
     This endpoint allows the frontend to silently renew sessions
-    without forcing the user to log in again.
+    without forcing the user to log in again. The old refresh token is
+    revoked immediately (token rotation) so it cannot be reused.
 
     Args:
-        refresh_token: The refresh JWT string (passed as query param).
+        body: JSON body containing the refresh token.
 
     Returns:
-        A new access_token with the same refresh_token.
+        A new access_token and a new refresh_token.
     """
+    incoming_refresh = body.refresh_token
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
     )
     try:
         # Decode and verify the refresh token
-        payload = jwt.decode(refresh_token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        payload = jwt.decode(incoming_refresh, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
 
         # Ensure this is actually a refresh token, not an access token
         if payload.get("type") != "refresh":
@@ -572,6 +570,11 @@ async def refresh_token(refresh_token: str, db: AsyncSession = Depends(get_db)) 
     except InvalidTokenError:
         raise credentials_exception
 
+    # Reject if this refresh token has already been revoked
+    old_jti = payload.get("jti")
+    if old_jti and await security.is_token_revoked(old_jti):
+        raise credentials_exception
+
     # Verify the user still exists in the database
     stmt = select(User).where(User.id == int(user_id))
     result = await db.execute(stmt)
@@ -580,14 +583,53 @@ async def refresh_token(refresh_token: str, db: AsyncSession = Depends(get_db)) 
     if not user:
         raise credentials_exception
 
-    # Issue a fresh access token (keep the same refresh token)
+    # Revoke the old refresh token before issuing a new one (token rotation)
+    if old_jti:
+        old_exp = payload.get("exp", 0)
+        now = int(datetime.now(timezone.utc).timestamp())
+        remaining_ttl = max(old_exp - now, 1)
+        await security.revoke_token(old_jti, remaining_ttl)
+
+    # Issue a fresh access token and a new refresh token
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    refresh_token_expires = timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
 
     return {
         "access_token": security.create_access_token(user.id, expires_delta=access_token_expires),
-        "refresh_token": refresh_token,  # Reuse the same refresh token
+        "refresh_token": security.create_refresh_token(user.id, expires_delta=refresh_token_expires),
         "token_type": "bearer",
     }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# ENDPOINT: Logout — revoke the current access token
+# ═══════════════════════════════════════════════════════════════════════
+@router.post("/logout")
+@limiter.limit("30/minute")
+async def logout(
+    request: Request,
+    token: str = Depends(oauth2_scheme),
+    current_user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    Log out the current user by revoking the active access token.
+
+    The token's JTI is added to the Redis blacklist with a TTL equal to
+    the token's remaining lifetime. Subsequent requests using the same
+    token will be rejected with 401.
+    """
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        jti = payload.get("jti")
+        exp = payload.get("exp")
+        if jti and exp:
+            now = int(datetime.now(timezone.utc).timestamp())
+            remaining_ttl = max(exp - now, 1)
+            await security.revoke_token(jti, remaining_ttl)
+    except InvalidTokenError:
+        pass  # Token already invalid — nothing to blacklist
+
+    return {"success": True, "message": "Logged out successfully."}
 
 
 # ═══════════════════════════════════════════════════════════════════════

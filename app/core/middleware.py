@@ -27,6 +27,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from app.core.observability import set_correlation_id
+from app.core.config import settings
 
 # Logger for request/response tracking
 logger = logging.getLogger("titancode.requests")
@@ -104,4 +105,19 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         response.headers["X-Process-Time"] = f"{duration_ms:.1f}ms"
         response.headers["X-Correlation-ID"] = correlation_id
 
+        return response
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Adds security-related HTTP headers to every response."""
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-XSS-Protection"] = "1; mode=block"
+        if settings.ENVIRONMENT not in ("development", "dev", "local", "test"):
+            response.headers["Strict-Transport-Security"] = (
+                "max-age=31536000; includeSubDomains; preload"
+            )
         return response

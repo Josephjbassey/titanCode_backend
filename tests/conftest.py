@@ -123,7 +123,7 @@ async def db_session():
         yield session
 
 
-_TEST_ADMIN_EMAIL = "ci_admin@titancode.test"
+_TEST_ADMIN_EMAIL = "ci_admin@titancode.tech"
 _TEST_ADMIN_PASSWORD = "TestAdminPass123!"
 
 

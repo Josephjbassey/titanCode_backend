@@ -150,10 +150,10 @@ class Settings(BaseSettings):
     STRIPE_SECRET_KEY: Optional[str] = None
     STRIPE_WEBHOOK_SECRET: Optional[str] = None
 
-    # ── Sumsub KYC (Identity Verification) ──────────────────────────────
-    SUMSUB_SECRET_KEY: Optional[str] = None
-    SUMSUB_APP_TOKEN: Optional[str] = None
-    SUMSUB_WEBHOOK_SECRET: Optional[str] = None
+    # ── Didit KYC (Identity Verification) ───────────────────────────────
+    DIDIT_CLIENT_ID: Optional[str] = None
+    DIDIT_CLIENT_SECRET: Optional[str] = None
+    DIDIT_WEBHOOK_SECRET: Optional[str] = None
 
     # ── Google OAuth ────────────────────────────────────────────────────
     GOOGLE_CLIENT_ID: Optional[str] = None

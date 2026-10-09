@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import jwt
 import secrets
+import uuid
 from passlib.context import CryptContext
 
 from app.core.config import settings
@@ -84,7 +85,7 @@ def create_access_token(subject: Union[str, Any], expires_delta: Optional[timede
         expire = datetime.now(timezone.utc) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
 
     # Build the JWT payload
-    to_encode = {"exp": expire, "sub": str(subject)}
+    to_encode = {"exp": expire, "sub": str(subject), "jti": str(uuid.uuid4())}
     encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt
 
@@ -110,7 +111,7 @@ def create_refresh_token(subject: Union[str, Any], expires_delta: Optional[timed
         expire = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
 
     # The "type" claim lets /refresh endpoint verify this is a refresh token
-    to_encode = {"exp": expire, "sub": str(subject), "type": "refresh"}
+    to_encode = {"exp": expire, "sub": str(subject), "type": "refresh", "jti": str(uuid.uuid4())}
     encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt
 
@@ -204,3 +205,24 @@ def mask_product_api_key(api_key: str) -> str:
     if len(api_key) <= 10:
         return "********"
     return f"{api_key[:7]}...{api_key[-4:]}"
+
+
+# ── Token Revocation (Redis Blacklist) ────────────────────────────────
+async def revoke_token(jti: str, ttl_seconds: int) -> None:
+    """Add a token JTI to the Redis revocation blacklist."""
+    from redis.asyncio import Redis
+    r = Redis.from_url(settings.REDIS_URL, decode_responses=True)
+    try:
+        await r.setex(f"revoked_token:{jti}", ttl_seconds, "1")
+    finally:
+        await r.aclose()
+
+
+async def is_token_revoked(jti: str) -> bool:
+    """Return True if this token JTI has been revoked."""
+    from redis.asyncio import Redis
+    r = Redis.from_url(settings.REDIS_URL, decode_responses=True)
+    try:
+        return bool(await r.exists(f"revoked_token:{jti}"))
+    finally:
+        await r.aclose()

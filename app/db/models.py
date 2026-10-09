@@ -103,19 +103,23 @@ class User(Base):
     phone_number = Column(String(50), nullable=True)
     github_url = Column(String(255), nullable=True)
     portfolio_url = Column(String(255), nullable=True)
-    role = Column(String(50), default="Member", nullable=False)
-    department_id = Column(Integer, ForeignKey("departments.id"), nullable=True)
+    role = Column(String(50), default="Member", nullable=False, index=True)
+    department_id = Column(Integer, ForeignKey("departments.id"), nullable=True, index=True)
     experience_years = Column(Integer, default=0)
     skills = Column(Text, nullable=True)                  # Comma-separated list
     tools = Column(Text, nullable=True)                   # Comma-separated list
     bank_name = Column(String(255), nullable=True)
     bank_account_number = Column(String(255), nullable=True)
-    status = Column(String(50), default="pending", nullable=False)
+    status = Column(String(50), default="pending", nullable=False, index=True)
     # ── Magic link fields (Client onboarding) ──────────────────────────
     magic_link_token = Column(String(512), nullable=True, index=True)
     magic_link_expires_at = Column(DateTime(timezone=True), nullable=True)
     onboarded = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow)
+    # ── KYC / Identity Verification ────────────────────────────────────
+    kyc_status = Column(String(50), default="not_started", nullable=False, index=True)  # not_started | pending | approved | declined
+    kyc_session_id = Column(String(255), nullable=True, index=True)   # Didit session reference — never store raw ID data
+    kyc_verified_at = Column(DateTime(timezone=True), nullable=True)
 
     # Many-to-one: a user belongs to one department
     department = relationship("Department", back_populates="users", foreign_keys=[department_id])
@@ -173,10 +177,10 @@ class Application(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    department_id = Column(Integer, ForeignKey("departments.id"), nullable=False)
+    department_id = Column(Integer, ForeignKey("departments.id"), nullable=False, index=True)
     github_url = Column(String(255), nullable=True)
     portfolio = Column(String(255), nullable=True)
-    status = Column(String(50), default="pending", nullable=False)
+    status = Column(String(50), default="pending", nullable=False, index=True)
     reviewed_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     reviewed_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -222,10 +226,10 @@ class Project(Base):
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(255), nullable=False)
     description = Column(Text, nullable=True)
-    client_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    client_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     budget = Column(Numeric(10, 2), default=0.00)         # Up to 99,999,999.99
     deadline = Column(DateTime(timezone=True), nullable=True)
-    status = Column(String(50), default="pending", nullable=False)
+    status = Column(String(50), default="pending", nullable=False, index=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
     # One-to-many: a project has many tasks
@@ -261,11 +265,11 @@ class Task(Base):
     )
 
     id = Column(Integer, primary_key=True, index=True)
-    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
-    assigned_user = Column(Integer, ForeignKey("users.id"), nullable=False)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    assigned_user = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     task_title = Column(String(255), nullable=False)
     description = Column(Text, nullable=True)
-    status = Column(String(50), default="open", nullable=False)
+    status = Column(String(50), default="open", nullable=False, index=True)
     deadline = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
@@ -331,7 +335,7 @@ class Transaction(Base):
     __tablename__ = "transactions"
 
     id = Column(Integer, primary_key=True, index=True)
-    wallet_id = Column(Integer, ForeignKey("wallets.id"), nullable=False)
+    wallet_id = Column(Integer, ForeignKey("wallets.id"), nullable=False, index=True)
     amount = Column(Numeric(12, 2), nullable=False)          # Always positive
     transaction_type = Column(String(20), nullable=False)    # "credit" or "debit"
     description = Column(String(500), nullable=True)         # e.g., "Payment for Project #12"
@@ -463,9 +467,9 @@ class Withdrawal(Base):
     __tablename__ = "withdrawals"
 
     id = Column(Integer, primary_key=True, index=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     amount = Column(Numeric(12, 2), nullable=False)
-    status = Column(String(50), default="pending", nullable=False)
+    status = Column(String(50), default="pending", nullable=False, index=True)
     bank_info = Column(Text, nullable=True)
     reviewed_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     external_payout_idempotency_key = Column(String(128), nullable=True, unique=True, index=True)
@@ -557,7 +561,7 @@ class ClientInvoice(Base):
     provider = Column(String(50), nullable=True)
     payment_url = Column(String(1000), nullable=True)
     provider_reference = Column(String(255), nullable=True)
-    status = Column(String(32), nullable=False, default="draft")
+    status = Column(String(32), nullable=False, default="draft", index=True)
     notes = Column(Text, nullable=True)
     created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)

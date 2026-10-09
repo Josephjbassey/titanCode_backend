@@ -152,16 +152,18 @@ async def update_project(
     if project_in.status == "completed" and project.status != "completed":
         trigger_payout = True
 
+    # Step 3: Apply all DB writes and commit
     for field, value in update_data.items():
         setattr(project, field, value)
-        
-    # Step 3: Update Members (M2M) if provided
+
+    # Update Members (M2M) if provided
     if project_in.member_ids is not None:
         res = await db.execute(select(User).where(User.id.in_(project_in.member_ids)))
         project.members = res.scalars().all()
 
-    # Step 4: Save changes
     await db.commit()
+
+    # Step 4: Refresh after commit
     await db.refresh(project, attribute_names=["members"])
     
     # Step 5: Trigger Background Payout Task (Constraint #2 compliance) & Slack Notification

@@ -12,7 +12,7 @@ Schema hierarchy:
     User       → The full read-only representation returned from the API.
 """
 
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, field_serializer
 from typing import Optional, List
 from datetime import datetime
 
@@ -99,6 +99,12 @@ class UserPrivate(User):
     """Private user schema (includes wallet/bank info for the owner/admin)."""
     bank_name: Optional[str] = None
     bank_account_number: Optional[str] = None
+
+    @field_serializer("bank_account_number")
+    def mask_bank_account(self, value: Optional[str]) -> Optional[str]:
+        if not value or len(value) < 4:
+            return value
+        return "••••" + value[-4:]
 
 
 class UserListResponse(BaseModel):

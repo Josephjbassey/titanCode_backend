@@ -31,12 +31,12 @@ from app.core.config import settings
 from app.core import security
 from app.core.logging_config import setup_logging
 from app.core.rate_limiter import limiter, rate_limit_exceeded_handler
-from app.core.middleware import RequestLoggingMiddleware
+from app.core.middleware import RequestLoggingMiddleware, SecurityHeadersMiddleware
 from app.core.observability import init_sentry
 from app.db.database import engine, AsyncSessionLocal
 from app.db.models import User, IntegrationConfig
 from app.core.domain_enums import UserRole, ApprovalStatus
-from app.api.v1.endpoints import auth, users, departments, applications, projects, tasks, wallets, notifications, files, meetings, products, revenue, financials, webhooks, client, billing, leads, dashboard, activity
+from app.api.v1.endpoints import auth, users, departments, applications, projects, tasks, wallets, notifications, files, meetings, products, revenue, financials, webhooks, client, billing, leads, dashboard, activity, kyc
 from app.api.v1.endpoints.integrations import router as integrations_router
 from app.api.v1.endpoints.public import router as public_router
 
@@ -87,7 +87,7 @@ async def seed_default_admin():
 # ═══════════════════════════════════════════════════════════════════════
 # DATABASE SEED: Known Integration Configs
 # ═══════════════════════════════════════════════════════════════════════
-KNOWN_INTEGRATIONS = ["hubspot", "slack", "paystack", "flutterwave", "stripe", "sumsub", "crisp"]
+KNOWN_INTEGRATIONS = ["hubspot", "slack", "paystack", "flutterwave", "stripe", "didit", "crisp"]
 
 
 async def seed_integration_configs():
@@ -187,6 +187,12 @@ app.add_middleware(SlowAPIMiddleware)
 # Also adds X-Process-Time header to responses.
 app.add_middleware(RequestLoggingMiddleware)
 
+# ── Security Headers Middleware ─────────────────────────────────────────
+# Adds X-Content-Type-Options, X-Frame-Options, X-XSS-Protection, and
+# (in production) Strict-Transport-Security to every response.
+# Registered before CORS so it runs inside the CORS layer.
+app.add_middleware(SecurityHeadersMiddleware)
+
 # ── CORS Middleware (Outermost) ─────────────────────────────────────────
 # Cross-Origin Resource Sharing: allows frontend origins to make requests.
 # Placed outermost so preflight OPTIONS requests are handled immediately.
@@ -195,8 +201,8 @@ if settings.cors_origins_list:
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,
         allow_credentials=True,   # Allow cookies / auth headers
-        allow_methods=["*"],      # Allow all HTTP methods (GET, POST, PUT, DELETE, OPTIONS)
-        allow_headers=["*"],      # Allow all headers
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization", "X-Requested-With", "Accept", "Origin"],
     )
 
 # ── Register API Routers ───────────────────────────────────────────────
@@ -223,6 +229,7 @@ app.include_router(billing.router, prefix=f"{settings.API_V1_STR}/billing", tags
 app.include_router(leads.router, prefix=f"{settings.API_V1_STR}/leads", tags=["leads"])
 app.include_router(dashboard.router, prefix=f"{settings.API_V1_STR}/dashboard", tags=["dashboard"])
 app.include_router(activity.router, prefix=f"{settings.API_V1_STR}/activity", tags=["activity"])
+app.include_router(kyc.router, prefix=f"{settings.API_V1_STR}/kyc", tags=["kyc"])
 app.include_router(integrations_router, prefix=f"{settings.API_V1_STR}/admin/integrations", tags=["Integrations"])
 app.include_router(public_router, prefix=f"{settings.API_V1_STR}/public", tags=["Public"])
 

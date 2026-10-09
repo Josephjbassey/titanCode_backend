@@ -19,6 +19,7 @@ API Routes (all prefixed with /api/v1/users):
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
+from sqlalchemy.orm import selectinload
 from typing import Any
 from sqlalchemy import func
 
@@ -80,7 +81,7 @@ async def list_users(
     count_stmt = select(func.count()).select_from(User).where(*filters)
     total = (await db.execute(count_stmt)).scalar_one()
 
-    stmt = select(User).where(*filters).order_by(User.created_at.desc()).offset(offset).limit(limit)
+    stmt = select(User).options(selectinload(User.department)).where(*filters).order_by(User.created_at.desc()).offset(offset).limit(limit)
     result = await db.execute(stmt)
     items = result.scalars().all()
     next_offset = offset + limit if offset + limit < total else None
