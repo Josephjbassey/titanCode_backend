@@ -7,6 +7,7 @@ These tasks are designed to avoid blocking request/response lifecycles.
 
 import asyncio
 import logging
+import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -19,6 +20,39 @@ from app.core.notifications import manager as notification_manager
 
 # Logger instance for the background worker
 logger = logging.getLogger(__name__)
+
+
+def celery_worker_enabled() -> bool:
+    """Return True when a live Celery worker should receive queued tasks."""
+    return bool(settings.START_CELERY_WORKER)
+
+
+def dispatch_task(task, *args, **kwargs) -> None:
+    """Send *task* to Celery, or run it in a daemon thread when the worker is off.
+
+    Call sites keep using enqueue_* helpers; this is the .delay fallback so
+    emails and notifications still fire without a Redis-backed worker.
+    """
+    if celery_worker_enabled():
+        task.delay(*args, **kwargs)
+        return
+
+    def _run():
+        try:
+            # Bound tasks inject `self` when called as a regular function.
+            task(*args, **kwargs)
+        except Exception:
+            logger.exception(
+                "In-process task failed",
+                extra={"task": getattr(task, "name", getattr(task, "__name__", repr(task)))},
+            )
+
+    threading.Thread(
+        target=_run,
+        daemon=True,
+        name=f"titancode-{getattr(task, 'name', 'task')}",
+    ).start()
+
 
 EMAIL_MAX_RETRIES = 5
 WEBSOCKET_MAX_RETRIES = 5
@@ -216,7 +250,8 @@ def enqueue_email_task(
 ) -> None:
     """Enqueue email task without blocking API responses."""
     try:
-        send_async_email.delay(
+        dispatch_task(
+            send_async_email,
             recipient_email=recipient_email,
             subject=subject,
             body=body,
@@ -232,6 +267,6 @@ def enqueue_email_task(
 def enqueue_websocket_task(user_id: int, message: Dict[str, Any]) -> None:
     """Enqueue websocket task without blocking API responses."""
     try:
-        send_websocket_notification.delay(user_id=user_id, message=message)
+        dispatch_task(send_websocket_notification, user_id=user_id, message=message)
     except Exception:
         logger.exception("Failed to enqueue websocket task", extra={"user_id": user_id})

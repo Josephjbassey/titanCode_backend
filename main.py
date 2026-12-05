@@ -134,7 +134,8 @@ async def lifespan(app: FastAPI):
         1. Seed the default admin account.
 
     Shutdown (after `yield`):
-        1. Dispose the database engine to close all connections cleanly.
+        1. Close the shared Redis client if it was created.
+        2. Dispose the database engine to close all connections cleanly.
     """
     # ── Startup ─────────────────────────────────────────────────────
     # Step 1: Initialize structured JSON logging (must be first)
@@ -161,6 +162,7 @@ async def lifespan(app: FastAPI):
     yield  # ← Application runs here, handling requests
 
     # ── Shutdown ────────────────────────────────────────────────────
+    await close_redis_client()
     await engine.dispose()
 
 
@@ -228,6 +230,26 @@ app.include_router(public_router, prefix=f"{settings.API_V1_STR}/public", tags=[
 # ═══════════════════════════════════════════════════════════════════════
 # HEALTH CHECK ENDPOINT
 # ═══════════════════════════════════════════════════════════════════════
+# Reused by /health/ready so readiness pings do not open a new Redis
+# connection on every call.
+_redis_client: Redis | None = None
+
+
+async def get_redis_client() -> Redis:
+    global _redis_client
+    if _redis_client is None:
+        _redis_client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
+    return _redis_client
+
+
+async def close_redis_client() -> None:
+    global _redis_client
+    if _redis_client is not None:
+        close = getattr(_redis_client, "aclose", None) or getattr(_redis_client, "close")
+        await close()
+        _redis_client = None
+
+
 @app.get("/health/live", tags=["health"])
 async def liveness_check():
     return {"status": "alive", "service": settings.PROJECT_NAME}
@@ -236,24 +258,22 @@ async def liveness_check():
 @app.get("/health/ready", tags=["health"])
 async def readiness_check():
     """
-    Simple health check endpoint.
+    Readiness check: Postgres and Redis must both respond.
 
-    Used by Docker healthchecks, load balancers, and monitoring tools
-    to verify the API is running. Returns the service name and status.
+    Used by monitoring tools to verify dependencies. The Redis client is
+    reused across calls. Render should health-check /health/live or /
+    instead of this path so pings do not burn command quota.
     """
     async with AsyncSessionLocal() as session:
         await session.execute(text("SELECT 1"))
 
-    redis_client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
-    try:
-        await redis_client.ping()
-    finally:
-        await redis_client.close()
+    redis_client = await get_redis_client()
+    await redis_client.ping()
 
     return {"status": "healthy", "service": settings.PROJECT_NAME}
 
 
 @app.get("/", tags=["health"])
 async def health_check_root():
-    """Backward-compatible root health endpoint."""
-    return await readiness_check()
+    """Cheap liveness endpoint: no database or Redis I/O."""
+    return {"status": "healthy", "service": settings.PROJECT_NAME}

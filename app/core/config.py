@@ -165,6 +165,9 @@ class Settings(BaseSettings):
     # ── Miscellaneous ───────────────────────────────────────────────────
     VERSION: str = "1.0.0"
     RATE_LIMIT_ENABLED: bool = True
+    # Start a Celery worker in start.sh / use Redis as a live broker.
+    # Default false: request-path tasks run in-process and Redis is not polled.
+    START_CELERY_WORKER: bool = False
     STORAGE_TYPE: str = "local"
     UPLOAD_DIR: str = "uploads"
     MAX_UPLOAD_SIZE_MB: int = 10
