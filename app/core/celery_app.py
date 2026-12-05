@@ -3,6 +3,12 @@ TitanCode Technologies — Celery Worker Configuration
 =====================================================
 Celery is used for background execution of side effects so API requests
 can return quickly and reliably.
+
+The Render web service does not start a worker by default
+(START_CELERY_WORKER=false). When the worker is disabled, tasks run
+in-process via the enqueue helpers (and task_always_eager as a safety
+net) so Redis is not polled. This app also drops the Redis result
+backend and remote control so a future worker stays quiet.
 """
 
 import ssl
@@ -16,10 +22,11 @@ if _redis_url.startswith("rediss://") and "ssl_cert_reqs" not in _redis_url:
     _sep = "&" if "?" in _redis_url else "?"
     _redis_url = f"{_redis_url}{_sep}ssl_cert_reqs=CERT_NONE"
 
+# No result backend: storing results on Redis is extra command volume
+# and these tasks do not read AsyncResult.
 celery_app = Celery(
     "titancode_worker",
     broker=_redis_url,
-    backend=_redis_url,
     include=["app.core.tasks", "app.tasks.financials"],
 )
 
@@ -32,9 +39,13 @@ celery_app.conf.update(
     timezone="UTC",
     enable_utc=True,
     task_track_started=True,
+    task_ignore_result=True,
+    result_backend=None,
+    worker_enable_remote_control=False,
+    worker_send_task_events=False,
+    broker_heartbeat=0,
     broker_connection_retry_on_startup=True,
     broker_use_ssl=_ssl_conf,
-    redis_backend_use_ssl=_ssl_conf,
     # Notification tasks are user-visible and non-idempotent; avoid late ACK
     # redelivery that can duplicate emails/websocket pushes.
     task_acks_late=False,
@@ -51,7 +62,10 @@ celery_app.conf.update(
         "send_async_email": {"queue": "notifications"},
         "send_websocket_notification": {"queue": "notifications"},
     },
-    broker_transport_options={"visibility_timeout": 3600},
+    broker_transport_options={
+        "visibility_timeout": 3600,
+        "brpop_timeout": 30,
+    },
     beat_schedule={
         "daily-financial-reconciliation": {
             "task": "run_daily_financial_reconciliation",
@@ -60,3 +74,9 @@ celery_app.conf.update(
         }
     },
 )
+
+# When no worker is running, execute .delay() in-process so leftover
+# call sites cannot enqueue to (or poll) Redis.
+if not settings.START_CELERY_WORKER:
+    celery_app.conf.task_always_eager = True
+    celery_app.conf.task_eager_propagates = True

@@ -1,9 +1,10 @@
 services:
   # ═════════════════════════════════════════════════════════════════════════
-  # TitanCode FastAPI Backend Web Service + In-Container Celery Worker
+  # TitanCode FastAPI Backend Web Service
   # ═════════════════════════════════════════════════════════════════════════
-  # Runs Alembic migrations, Celery background worker, and Gunicorn/Uvicorn
-  # in a single container on Render's 100% Free Plan ($0/month).
+  # Runs Alembic migrations and Gunicorn/Uvicorn in a single container on
+  # Render's 100% Free Plan ($0/month). Celery is off by default
+  # (START_CELERY_WORKER=false) to avoid burning Upstash Redis commands.
   # Database is hosted on Neon (Free) and Redis on Upstash (Free).
   # ═════════════════════════════════════════════════════════════════════════
   - type: web
@@ -48,5 +49,7 @@ services:
         value: "1"
       - key: CELERY_CONCURRENCY
         value: "1"
+      - key: START_CELERY_WORKER
+        value: "false"
       - key: PORT
         value: "8000"

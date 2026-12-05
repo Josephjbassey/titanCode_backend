@@ -45,5 +45,5 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 RUN chmod +x ./start.sh
 
-# Step 7: Launch migrations, Celery worker, and FastAPI server
+# Step 7: Launch migrations, optional Celery worker, and FastAPI server
 CMD ["./start.sh"]
