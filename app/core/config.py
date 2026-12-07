@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     PROJECT_NAME: str = "TitanCode Technologies Backend Service"
 
     # Admin Seeding
-    FIRST_SUPERUSER: EmailStr = "admin@titancode.com"
+    FIRST_SUPERUSER: EmailStr = "admin@titancode.tech"
     FIRST_SUPERUSER_PASSWORD: Optional[str] = None
     AUTO_SEED_DEFAULT_ADMIN: bool = True
 
@@ -139,7 +139,7 @@ class Settings(BaseSettings):
     SMTP_HOST: Optional[str] = None
     SMTP_USER: Optional[str] = None
     SMTP_PASSWORD: Optional[str] = None
-    EMAILS_FROM_EMAIL: Optional[str] = "info@titancode.com"
+    EMAILS_FROM_EMAIL: Optional[str] = "info@titancode.tech"
     EMAILS_FROM_NAME: Optional[str] = "TitanCode Technologies"
     
     # ── Payment Gateways (Paystack Transfers, Flutterwave & Stripe) ─────

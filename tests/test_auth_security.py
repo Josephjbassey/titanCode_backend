@@ -97,20 +97,20 @@ def patch_redis_revocation(fake_revocation_store, monkeypatch):
     """Patch security.revoke_token and security.is_token_revoked to use in-memory store."""
     monkeypatch.setattr(
         "app.core.security.revoke_token",
-        AsyncMock(side_effect=lambda jti, ttl: fake_revocation_store.revoke(jti, ttl)),
+        AsyncMock(side_effect=fake_revocation_store.revoke),
     )
     monkeypatch.setattr(
         "app.core.security.is_token_revoked",
-        AsyncMock(side_effect=lambda jti: fake_revocation_store.is_revoked(jti)),
+        AsyncMock(side_effect=fake_revocation_store.is_revoked),
     )
     # Also patch via the auth module's imported reference
     monkeypatch.setattr(
         "app.api.v1.endpoints.auth.security.revoke_token",
-        AsyncMock(side_effect=lambda jti, ttl: fake_revocation_store.revoke(jti, ttl)),
+        AsyncMock(side_effect=fake_revocation_store.revoke),
     )
     monkeypatch.setattr(
         "app.api.v1.endpoints.auth.security.is_token_revoked",
-        AsyncMock(side_effect=lambda jti: fake_revocation_store.is_revoked(jti)),
+        AsyncMock(side_effect=fake_revocation_store.is_revoked),
     )
 
 

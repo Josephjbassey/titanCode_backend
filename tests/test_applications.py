@@ -1,5 +1,6 @@
 import pytest
 from httpx import AsyncClient
+from app.core.config import settings
 from app.core.security import create_access_token
 from datetime import timedelta
 
@@ -7,7 +8,7 @@ from datetime import timedelta
 async def test_apply_invalid_department(client: AsyncClient):
     """Verify that applying to a non-existent department returns 404, not 500."""
     # Login as admin to get a token
-    login_data = {"username": "admin@titancode.com", "password": "TitanCodeAdmin123!"}
+    login_data = {"username": settings.FIRST_SUPERUSER, "password": settings.FIRST_SUPERUSER_PASSWORD}
     login_resp = await client.post("/api/v1/auth/login", data=login_data)
     token = login_resp.json()["access_token"]
     
@@ -30,7 +31,7 @@ async def test_apply_invalid_department(client: AsyncClient):
 async def test_apply_security_id_inferred(client: AsyncClient):
     """Verify that user_id is inferred from token and user cannot specify a different one."""
     # Login as admin (ID 1)
-    login_data = {"username": "admin@titancode.com", "password": "TitanCodeAdmin123!"}
+    login_data = {"username": settings.FIRST_SUPERUSER, "password": settings.FIRST_SUPERUSER_PASSWORD}
     login_resp = await client.post("/api/v1/auth/login", data=login_data)
     token = login_resp.json()["access_token"]
     

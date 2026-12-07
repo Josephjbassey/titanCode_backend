@@ -669,3 +669,21 @@ class IntegrationEvent(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     integration = relationship("IntegrationConfig", back_populates="events")
+
+
+class UserSession(Base):
+    """Tracks active multi-device login sessions for a user."""
+    __tablename__ = "user_sessions"
+
+    id = Column(String(64), primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    jti = Column(String(64), nullable=False, index=True)
+    refresh_jti = Column(String(64), nullable=True, index=True)
+    device = Column(String(120), default="Unknown Device", nullable=False)
+    browser = Column(String(120), default="Unknown Browser", nullable=False)
+    location = Column(String(120), default="Unknown", nullable=False)
+    ip_address = Column(String(64), default="0.0.0.0", nullable=False)
+    is_revoked = Column(Boolean, default=False, nullable=False, index=True)
+    last_active = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)

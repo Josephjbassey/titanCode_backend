@@ -90,7 +90,7 @@ async def create_lead(payload: LeadCreate, db: AsyncSession = Depends(get_db)) -
     await db.refresh(inquiry)
 
     # 1. NOTIFY INTERNAL TEAM (HR/Admin)
-    hr_email = settings.EMAILS_FROM_EMAIL or "info@titancode.com"
+    hr_email = settings.EMAILS_FROM_EMAIL or "info@titancode.tech"
     enqueue_email_task(
         recipient_email=hr_email,
         subject=f"[New Lead] {payload.name} - {payload.project_type or 'General Inquiry'}",
@@ -210,8 +210,8 @@ async def sync_lead_hubspot_endpoint(
         "company": lead.company,
         "message": lead.message,
     }
-    await IntegrationService.dispatch_hubspot_contact(db, lead_dict)
-    return {"lead_id": lead.id, "email": lead.email, "full_name": lead.full_name, "status": "dispatched"}
+    sync_res = await IntegrationService.dispatch_hubspot_contact(db, lead_dict)
+    return {"lead_id": lead.id, "email": lead.email, "full_name": lead.full_name, "status": "dispatched", "sync_result": sync_res}
 
 
 @router.patch("/{lead_id}", response_model=ClientInquirySchema)
@@ -337,7 +337,7 @@ async def create_contact(payload: ContactCreate, db: AsyncSession = Depends(get_
     await db.refresh(inquiry)
 
     # Notify internal team
-    hr_email = settings.EMAILS_FROM_EMAIL or "info@titancode.com"
+    hr_email = settings.EMAILS_FROM_EMAIL or "info@titancode.tech"
     enqueue_email_task(
         recipient_email=hr_email,
         subject=f"[Contact Form] {payload.subject} — {payload.first_name} {payload.last_name}",

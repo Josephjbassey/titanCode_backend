@@ -171,7 +171,9 @@ async def lifespan(app: FastAPI):
 # ═══════════════════════════════════════════════════════════════════════
 app = FastAPI(
     title=settings.PROJECT_NAME,                         # Shows in Swagger UI header
-    openapi_url=f"{settings.API_V1_STR}/openapi.json",   # OpenAPI spec location
+    openapi_url=f"{settings.API_V1_STR}/openapi.json" if settings.is_dev_environment else None,
+    docs_url="/docs" if settings.is_dev_environment else None,
+    redoc_url="/redoc" if settings.is_dev_environment else None,
     lifespan=lifespan,                                   # Attach startup/shutdown logic
 )
 

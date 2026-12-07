@@ -299,15 +299,21 @@ async def didit_kyc_webhook(
     - status: "In Progress"  → verification underway
     vendor_data carries the user_id we passed at session creation.
     """
-    secret = settings.DIDIT_WEBHOOK_SECRET or ""
-    payload = await request.body()
+    if not x_didit_signature:
+        logger.warning("Rejected Didit KYC webhook: missing X-Didit-Signature header")
+        raise HTTPException(status_code=400, detail="Missing X-Didit-Signature header")
 
-    if secret and x_didit_signature:
-        # Didit signs with HMAC-SHA256
-        expected = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, x_didit_signature):
-            logger.warning("Rejected Didit KYC webhook: invalid HMAC signature")
-            raise HTTPException(status_code=400, detail="Invalid signature")
+    secret = settings.DIDIT_WEBHOOK_SECRET or ""
+    if not secret:
+        logger.error("Rejected Didit KYC webhook: secret not configured")
+        raise HTTPException(status_code=500, detail="Webhook secret is not configured")
+
+    payload = await request.body()
+    # Didit signs with HMAC-SHA256
+    expected = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, x_didit_signature):
+        logger.warning("Rejected Didit KYC webhook: invalid HMAC signature")
+        raise HTTPException(status_code=400, detail="Invalid signature")
 
     try:
         event = DiditWebhookEnvelope.model_validate_json(payload)
@@ -356,20 +362,34 @@ async def stripe_webhook(
     stripe_signature: str = Header(None),
     db_session: AsyncSession = Depends(get_db),
 ):
-    secret = settings.STRIPE_WEBHOOK_SECRET
-    payload = await request.body()
+    if not stripe_signature:
+        logger.warning("Rejected Stripe webhook: missing stripe-signature header")
+        raise HTTPException(status_code=400, detail="Missing stripe-signature header")
 
-    if secret and stripe_signature:
-        # Basic signature timestamp check and signature validation
-        sig_parts = dict(item.split("=") for item in stripe_signature.split(",") if "=" in item)
-        timestamp = sig_parts.get("t")
-        v1_sig = sig_parts.get("v1")
-        if timestamp and v1_sig:
-            signed_payload = f"{timestamp}.".encode("utf-8") + payload
-            expected_mac = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(expected_mac, v1_sig):
-                logger.warning("Rejected Stripe webhook: signature mismatch")
-                raise HTTPException(status_code=400, detail="Invalid Stripe signature")
+    secret = settings.STRIPE_WEBHOOK_SECRET or ""
+    if not secret:
+        logger.error("Rejected Stripe webhook: secret not configured")
+        raise HTTPException(status_code=500, detail="Webhook secret is not configured")
+
+    payload = await request.body()
+    sig_parts = dict(item.split("=", 1) for item in stripe_signature.split(",") if "=" in item)
+    timestamp = sig_parts.get("t")
+    v1_sig = sig_parts.get("v1")
+    if not timestamp or not v1_sig:
+        logger.warning("Rejected Stripe webhook: malformed stripe-signature header")
+        raise HTTPException(status_code=400, detail="Invalid Stripe signature header")
+
+    try:
+        WebhookService.validate_timestamp(int(timestamp))
+    except (ValueError, WebhookValidationError) as exc:
+        logger.warning("Rejected Stripe webhook: invalid or expired timestamp (%s)", exc)
+        raise HTTPException(status_code=400, detail="Expired or invalid Stripe webhook timestamp")
+
+    signed_payload = f"{timestamp}.".encode("utf-8") + payload
+    expected_mac = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_mac, v1_sig):
+        logger.warning("Rejected Stripe webhook: signature mismatch")
+        raise HTTPException(status_code=400, detail="Invalid Stripe signature")
 
     try:
         event = StripeWebhookEnvelope.model_validate_json(payload)

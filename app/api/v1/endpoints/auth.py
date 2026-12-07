@@ -20,8 +20,10 @@ Security Utilities (used by other endpoint modules):
     RoleChecker              — Callable class for Role-Based Access Control (RBAC).
 """
 
-import random
+import html
+import secrets
 import string
+import uuid
 from datetime import timedelta, datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status, Request
@@ -40,7 +42,7 @@ from app.core import security
 from app.core.email import send_email
 from app.core.tasks import enqueue_email_task
 from app.db.database import get_db
-from app.db.models import User
+from app.db.models import User, UserSession
 from app.schemas.user import UserCreate, User as UserSchema, UserPrivate, UserUpdate
 from app.schemas.token import Token, TokenPayload
 from app.core.rate_limiter import limiter
@@ -163,6 +165,8 @@ async def get_current_user(
     try:
         # Decode the JWT and extract the payload
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        if payload.get("type") == "refresh":
+            raise credentials_exception
         user_id: str = payload.get("sub")
         if user_id is None:
             raise credentials_exception
@@ -178,6 +182,18 @@ async def get_current_user(
             detail="Token has been revoked",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    # Check if the session itself has been revoked in the database
+    sid = payload.get("sid")
+    if sid:
+        sess_res = await db.execute(select(UserSession).where(UserSession.id == sid))
+        sess = sess_res.scalars().first()
+        if sess and sess.is_revoked:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session has been revoked",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
     # Look up the user in the database by their ID from the token
     stmt = select(User).where(User.id == int(token_data.sub))
@@ -310,7 +326,7 @@ async def register(request: Request, user_in: UserCreate, db: AsyncSession = Dep
                 f"— The TitanCode Team"
             ),
             html_content=(
-                f"<p>Hi <strong>{user.full_name}</strong>,</p>"
+                f"<p>Hi <strong>{html.escape(user.full_name)}</strong>,</p>"
                 f"<p>Welcome to <strong>TitanCode Technologies</strong>!</p>"
                 f"<p>Your client portal is now active. You can track project milestones, "
                 f"communicate with our tech leads, and manage escrow funding directly from your dashboard.</p>"
@@ -329,7 +345,7 @@ async def register(request: Request, user_in: UserCreate, db: AsyncSession = Dep
                 f"— The TitanCode Team"
             ),
             html_content=(
-                f"<p>Hi <strong>{user.full_name}</strong>,</p>"
+                f"<p>Hi <strong>{html.escape(user.full_name)}</strong>,</p>"
                 f"<p>Thank you for registering with <strong>TitanCode Technologies</strong>!</p>"
                 f"<p>Your account has been created and is currently <strong>pending review</strong> "
                 f"by our team. You will receive a notification once your application has been approved.</p>"
@@ -359,6 +375,12 @@ async def qualify_user_role(
     - Choosing 'Client' immediately approves the account and marks onboarded=True.
     - Choosing 'Member' or 'Applicant' preserves the pending review workflow.
     """
+    if current_user.status == ApprovalStatus.REJECTED.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Rejected accounts cannot self-qualify.",
+        )
+
     selected_role = body.role.strip().capitalize()
     if selected_role not in ["Client", "Member", "Applicant"]:
         raise HTTPException(
@@ -367,10 +389,7 @@ async def qualify_user_role(
         )
 
     current_user.role = selected_role
-    if selected_role == "Client":
-        current_user.status = ApprovalStatus.APPROVED.value
-        current_user.onboarded = True
-    else:
+    if current_user.status != ApprovalStatus.APPROVED.value:
         current_user.status = ApprovalStatus.PENDING.value
 
     await db.commit()
@@ -382,6 +401,91 @@ async def qualify_user_role(
 # ═══════════════════════════════════════════════════════════════════════
 # ENDPOINT: Login and receive tokens
 # ═══════════════════════════════════════════════════════════════════════
+def _parse_user_agent(ua: str) -> tuple[str, str]:
+    """Extract human-friendly (device, browser) labels from a User-Agent string."""
+    ua_lower = (ua or "").lower()
+    if "iphone" in ua_lower:
+        device = "iPhone"
+    elif "ipad" in ua_lower:
+        device = "iPad"
+    elif "android" in ua_lower:
+        device = "Android Device"
+    elif "mac os" in ua_lower or "macintosh" in ua_lower:
+        device = "Mac"
+    elif "windows" in ua_lower:
+        device = "Windows PC"
+    elif "linux" in ua_lower:
+        device = "Linux"
+    else:
+        device = "Web Client"
+
+    if "edg/" in ua_lower or "edge/" in ua_lower:
+        browser = "Microsoft Edge"
+    elif "chrome/" in ua_lower and "chromium" not in ua_lower:
+        browser = "Google Chrome"
+    elif "firefox/" in ua_lower:
+        browser = "Firefox"
+    elif "safari/" in ua_lower and "chrome/" not in ua_lower:
+        browser = "Safari"
+    elif "curl/" in ua_lower:
+        browser = "cURL"
+    elif "httpx" in ua_lower or "python" in ua_lower:
+        browser = "API Client"
+    else:
+        browser = "Browser"
+
+    return device, browser
+
+
+def _extract_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:64]
+    if request.client and request.client.host:
+        return request.client.host[:64]
+    return "0.0.0.0"
+
+
+async def _create_session_and_tokens(request: Request, db: AsyncSession, user: User) -> dict[str, str]:
+    """Create a UserSession record and return access + refresh JWTs bound to it."""
+    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    refresh_token_expires = timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+
+    session_id = str(uuid.uuid4())
+    access_jti = str(uuid.uuid4())
+    refresh_jti = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    device, browser = _parse_user_agent(request.headers.get("user-agent", ""))
+    ip_address = _extract_client_ip(request)
+
+    db.add(
+        UserSession(
+            id=session_id,
+            user_id=user.id,
+            jti=access_jti,
+            refresh_jti=refresh_jti,
+            device=device,
+            browser=browser,
+            location="Unknown",
+            ip_address=ip_address,
+            is_revoked=False,
+            last_active=now,
+            expires_at=now + refresh_token_expires,
+        )
+    )
+    await db.commit()
+
+    return {
+        "access_token": security.create_access_token(
+            user.id, expires_delta=access_token_expires, sid=session_id, jti=access_jti
+        ),
+        "refresh_token": security.create_refresh_token(
+            user.id, expires_delta=refresh_token_expires, sid=session_id, jti=refresh_jti
+        ),
+        "token_type": "bearer",
+    }
+
+
 @router.post("/login", response_model=Token)
 @limiter.limit("5/minute")  # Strict limit to prevent brute-force attacks
 async def login(
@@ -430,15 +534,7 @@ async def login(
 
     _ensure_user_is_approved(user)
 
-    # Generate both tokens
-    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    refresh_token_expires = timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-
-    return {
-        "access_token": security.create_access_token(user.id, expires_delta=access_token_expires),
-        "refresh_token": security.create_refresh_token(user.id, expires_delta=refresh_token_expires),
-        "token_type": "bearer",
-    }
+    return await _create_session_and_tokens(request, db, user)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -517,15 +613,7 @@ async def google_auth(
 
     _ensure_user_is_approved(user)
 
-    # Issue JWT tokens
-    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    refresh_token_expires = timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-
-    return {
-        "access_token": security.create_access_token(user.id, expires_delta=access_token_expires),
-        "refresh_token": security.create_refresh_token(user.id, expires_delta=refresh_token_expires),
-        "token_type": "bearer",
-    }
+    return await _create_session_and_tokens(request, db, user)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -583,20 +671,45 @@ async def refresh_token(request: Request, body: RefreshRequest, db: AsyncSession
     if not user:
         raise credentials_exception
 
+    _ensure_user_is_approved(user)
+
+    # Reject if the session has been revoked in the database
+    sid = payload.get("sid")
+    session_obj = None
+    if sid:
+        sess_res = await db.execute(select(UserSession).where(UserSession.id == sid))
+        session_obj = sess_res.scalars().first()
+        if session_obj and session_obj.is_revoked:
+            raise credentials_exception
+
     # Revoke the old refresh token before issuing a new one (token rotation)
     if old_jti:
         old_exp = payload.get("exp", 0)
-        now = int(datetime.now(timezone.utc).timestamp())
-        remaining_ttl = max(old_exp - now, 1)
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        remaining_ttl = max(old_exp - now_ts, 1)
         await security.revoke_token(old_jti, remaining_ttl)
 
     # Issue a fresh access token and a new refresh token
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     refresh_token_expires = timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    new_access_jti = str(uuid.uuid4())
+    new_refresh_jti = str(uuid.uuid4())
+
+    if session_obj:
+        now_dt = datetime.now(timezone.utc)
+        session_obj.jti = new_access_jti
+        session_obj.refresh_jti = new_refresh_jti
+        session_obj.last_active = now_dt
+        session_obj.expires_at = now_dt + refresh_token_expires
+        await db.commit()
 
     return {
-        "access_token": security.create_access_token(user.id, expires_delta=access_token_expires),
-        "refresh_token": security.create_refresh_token(user.id, expires_delta=refresh_token_expires),
+        "access_token": security.create_access_token(
+            user.id, expires_delta=access_token_expires, sid=sid, jti=new_access_jti
+        ),
+        "refresh_token": security.create_refresh_token(
+            user.id, expires_delta=refresh_token_expires, sid=sid, jti=new_refresh_jti
+        ),
         "token_type": "bearer",
     }
 
@@ -610,26 +723,125 @@ async def logout(
     request: Request,
     token: str = Depends(oauth2_scheme),
     current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
 ) -> Any:
     """
-    Log out the current user by revoking the active access token.
-
-    The token's JTI is added to the Redis blacklist with a TTL equal to
-    the token's remaining lifetime. Subsequent requests using the same
-    token will be rejected with 401.
+    Log out the current user by revoking the active access token and session.
     """
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
         jti = payload.get("jti")
         exp = payload.get("exp")
+        sid = payload.get("sid")
         if jti and exp:
             now = int(datetime.now(timezone.utc).timestamp())
             remaining_ttl = max(exp - now, 1)
             await security.revoke_token(jti, remaining_ttl)
+        if sid:
+            sess_res = await db.execute(
+                select(UserSession).where(UserSession.id == sid, UserSession.user_id == current_user.id)
+            )
+            sess = sess_res.scalars().first()
+            if sess and not sess.is_revoked:
+                sess.is_revoked = True
+                if sess.refresh_jti:
+                    await security.revoke_token(
+                        sess.refresh_jti,
+                        int(timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS).total_seconds()),
+                    )
+                await db.commit()
     except InvalidTokenError:
         pass  # Token already invalid — nothing to blacklist
 
     return {"success": True, "message": "Logged out successfully."}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# ENDPOINTS: Multi-device Session Management
+# ═══════════════════════════════════════════════════════════════════════
+class UserSessionOut(BaseModel):
+    id: str
+    device: str
+    browser: str
+    location: str
+    ip_address: str
+    is_current: bool
+    last_active: str
+
+
+@router.get("/sessions", response_model=List[UserSessionOut])
+@limiter.limit("30/minute")
+async def list_sessions(
+    request: Request,
+    token: str = Depends(oauth2_scheme),
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> Any:
+    """List active (non-revoked, non-expired) login sessions for the current user."""
+    current_sid: str | None = None
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        current_sid = payload.get("sid")
+    except InvalidTokenError:
+        pass
+
+    now = datetime.now(timezone.utc)
+    stmt = (
+        select(UserSession)
+        .where(
+            UserSession.user_id == current_user.id,
+            UserSession.is_revoked.is_(False),
+            UserSession.expires_at > now,
+        )
+        .order_by(UserSession.last_active.desc())
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+    return [
+        UserSessionOut(
+            id=row.id,
+            device=row.device,
+            browser=row.browser,
+            location=row.location,
+            ip_address=row.ip_address,
+            is_current=(current_sid is not None and row.id == current_sid),
+            last_active=row.last_active.isoformat() if row.last_active else now.isoformat(),
+        )
+        for row in rows
+    ]
+
+
+@router.delete("/sessions/{session_id}")
+@limiter.limit("30/minute")
+async def revoke_session(
+    request: Request,
+    session_id: str,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> Any:
+    """Revoke a specific login session belonging to the current user."""
+    stmt = select(UserSession).where(
+        UserSession.id == session_id,
+        UserSession.user_id == current_user.id,
+    )
+    sess = (await db.execute(stmt)).scalars().first()
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    sess.is_revoked = True
+    await db.commit()
+
+    if sess.jti:
+        await security.revoke_token(
+            sess.jti,
+            int(timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES).total_seconds()),
+        )
+    if sess.refresh_jti:
+        await security.revoke_token(
+            sess.refresh_jti,
+            int(timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS).total_seconds()),
+        )
+
+    return {"success": True, "message": "Session revoked."}
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -701,7 +913,7 @@ async def request_otp(
     user = result.scalars().first()
 
     if user:
-        otp_code = "".join(random.choices(string.digits, k=6))
+        otp_code = "".join(secrets.choice(string.digits) for _ in range(6))
         await _save_otp(body.email, otp_code, expire_seconds=600)
 
         enqueue_email_task(
@@ -715,7 +927,7 @@ async def request_otp(
                 f"— The TitanCode Team"
             ),
             html_content=(
-                f"<p>Hi <strong>{user.full_name}</strong>,</p>"
+                f"<p>Hi <strong>{html.escape(user.full_name)}</strong>,</p>"
                 f"<p>Your password reset code is:</p>"
                 f"<p style='font-size:32px;font-weight:bold;letter-spacing:8px;text-align:center;"
                 f"padding:16px;background:#f5f5f5;border-radius:8px;margin:16px 0;'>{otp_code}</p>"
@@ -831,6 +1043,8 @@ async def reset_password(
 
     if not user:
         raise credentials_exception
+
+    _ensure_user_is_approved(user)
 
     if len(new_password) < 8:
         raise HTTPException(

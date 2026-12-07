@@ -24,7 +24,10 @@ import secrets
 import uuid
 from passlib.context import CryptContext
 
+import logging
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 # ── Password Hashing Context ───────────────────────────────────────────
 # CryptContext manages hashing schemes. We use bcrypt (industry standard).
@@ -63,7 +66,12 @@ def get_password_hash(password: str) -> str:
     return pwd_context.hash(password)
 
 
-def create_access_token(subject: Union[str, Any], expires_delta: Optional[timedelta] = None) -> str:
+def create_access_token(
+    subject: Union[str, Any],
+    expires_delta: Optional[timedelta] = None,
+    sid: Optional[str] = None,
+    jti: Optional[str] = None,
+) -> str:
     """
     Generate a short-lived JWT access token.
 
@@ -71,13 +79,8 @@ def create_access_token(subject: Union[str, Any], expires_delta: Optional[timede
     `Authorization: Bearer <token>` header. It contains:
         - sub: The user's ID (as a string).
         - exp: Expiration timestamp.
-
-    Args:
-        subject:       The user's unique identifier (usually user.id).
-        expires_delta: Optional custom expiry. Defaults to 15 minutes.
-
-    Returns:
-        An encoded JWT string.
+        - jti: Unique token ID for revocation.
+        - sid: Optional session ID for multi-device tracking.
     """
     if expires_delta:
         expire = datetime.now(timezone.utc) + expires_delta
@@ -85,25 +88,25 @@ def create_access_token(subject: Union[str, Any], expires_delta: Optional[timede
         expire = datetime.now(timezone.utc) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
 
     # Build the JWT payload
-    to_encode = {"exp": expire, "sub": str(subject), "jti": str(uuid.uuid4())}
+    to_encode = {"exp": expire, "sub": str(subject), "jti": jti or str(uuid.uuid4())}
+    if sid:
+        to_encode["sid"] = sid
     encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt
 
 
-def create_refresh_token(subject: Union[str, Any], expires_delta: Optional[timedelta] = None) -> str:
+def create_refresh_token(
+    subject: Union[str, Any],
+    expires_delta: Optional[timedelta] = None,
+    sid: Optional[str] = None,
+    jti: Optional[str] = None,
+) -> str:
     """
     Generate a long-lived JWT refresh token.
 
     Refresh tokens are used to obtain new access tokens without
     forcing the user to log in again. They include a `type: "refresh"`
     claim so the backend can distinguish them from access tokens.
-
-    Args:
-        subject:       The user's unique identifier (usually user.id).
-        expires_delta: Optional custom expiry. Defaults to 7 days.
-
-    Returns:
-        An encoded JWT string.
     """
     if expires_delta:
         expire = datetime.now(timezone.utc) + expires_delta
@@ -111,7 +114,14 @@ def create_refresh_token(subject: Union[str, Any], expires_delta: Optional[timed
         expire = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
 
     # The "type" claim lets /refresh endpoint verify this is a refresh token
-    to_encode = {"exp": expire, "sub": str(subject), "type": "refresh", "jti": str(uuid.uuid4())}
+    to_encode = {
+        "exp": expire,
+        "sub": str(subject),
+        "type": "refresh",
+        "jti": jti or str(uuid.uuid4()),
+    }
+    if sid:
+        to_encode["sid"] = sid
     encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt
 
@@ -210,19 +220,26 @@ def mask_product_api_key(api_key: str) -> str:
 # ── Token Revocation (Redis Blacklist) ────────────────────────────────
 async def revoke_token(jti: str, ttl_seconds: int) -> None:
     """Add a token JTI to the Redis revocation blacklist."""
-    from redis.asyncio import Redis
-    r = Redis.from_url(settings.REDIS_URL, decode_responses=True)
     try:
-        await r.setex(f"revoked_token:{jti}", ttl_seconds, "1")
-    finally:
-        await r.aclose()
+        from redis.asyncio import Redis
+        r = Redis.from_url(settings.REDIS_URL, decode_responses=True, socket_connect_timeout=1.5, socket_timeout=1.5)
+        try:
+            await r.setex(f"revoked_token:{jti}", ttl_seconds, "1")
+        finally:
+            await r.aclose()
+    except Exception as exc:
+        logger.warning("Redis unreachable during revoke_token: %s", exc)
 
 
 async def is_token_revoked(jti: str) -> bool:
     """Return True if this token JTI has been revoked."""
-    from redis.asyncio import Redis
-    r = Redis.from_url(settings.REDIS_URL, decode_responses=True)
     try:
-        return bool(await r.exists(f"revoked_token:{jti}"))
-    finally:
-        await r.aclose()
+        from redis.asyncio import Redis
+        r = Redis.from_url(settings.REDIS_URL, decode_responses=True, socket_connect_timeout=1.5, socket_timeout=1.5)
+        try:
+            return bool(await r.exists(f"revoked_token:{jti}"))
+        finally:
+            await r.aclose()
+    except Exception as exc:
+        logger.warning("Redis unreachable during is_token_revoked check: %s", exc)
+        return False

@@ -46,13 +46,13 @@ async def test_duplicate_reject_action_is_idempotent(
     email = f"dup_action_{uuid.uuid4().hex[:8]}@test.com"
     user_headers = await _register_and_login_user(client, db_session, email)
     user = (await db_session.execute(select(User).where(User.email == email))).scalars().first()
-    wallet = Wallet(user_id=user.id, balance=Decimal("100.00"), currency="USD")
+    wallet = Wallet(user_id=user.id, balance=Decimal("200.00"), currency="USD")
     db_session.add(wallet)
     await db_session.commit()
 
     req = await client.post(
         "/api/v1/financials/withdrawals/request",
-        json={"amount": "40.00", "bank_info": "bank-123"},
+        json={"amount": "60.00", "bank_info": "bank-123"},
         headers=user_headers,
     )
     assert req.status_code == 201
@@ -73,7 +73,7 @@ async def test_duplicate_reject_action_is_idempotent(
     assert second.status_code == 200
 
     await db_session.refresh(wallet)
-    assert wallet.balance == Decimal("100.00")
+    assert wallet.balance == Decimal("200.00")
 
 
 @pytest.mark.asyncio
@@ -161,12 +161,12 @@ async def test_paid_transition_requires_idempotency_key(
     email = f"idempotency_{uuid.uuid4().hex[:8]}@test.com"
     user_headers = await _register_and_login_user(client, db_session, email)
     user = (await db_session.execute(select(User).where(User.email == email))).scalars().first()
-    db_session.add(Wallet(user_id=user.id, balance=Decimal("80.00"), currency="USD"))
+    db_session.add(Wallet(user_id=user.id, balance=Decimal("200.00"), currency="USD"))
     await db_session.commit()
 
     req = await client.post(
         "/api/v1/financials/withdrawals/request",
-        json={"amount": "20.00", "bank_info": "bank-idem"},
+        json={"amount": "60.00", "bank_info": "bank-idem"},
         headers=user_headers,
     )
     withdrawal_id = req.json()["id"]

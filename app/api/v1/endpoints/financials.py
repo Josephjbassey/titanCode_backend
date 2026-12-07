@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.future import select
+from sqlalchemy import select, update
 
 from app.core.config import settings
 from app.db.database import get_db
@@ -293,6 +293,10 @@ async def process_withdrawal(
                 status_code=409,
                 detail="Withdrawal already has a different external payout idempotency key",
             )
+        if current_status == "paid":
+            # Idempotent replay with matching key
+            return withdrawal
+
         if not withdrawal.external_payout_idempotency_key:
             withdrawal.external_payout_idempotency_key = payout_key
 
@@ -336,10 +340,6 @@ async def process_withdrawal(
                     transfer_data.get("transfer_code"),
                     transfer_data.get("status"),
                 )
-                # Store the Paystack transfer_code for webhook reconciliation
-                if transfer_data.get("transfer_code"):
-                    withdrawal.external_payout_idempotency_key = transfer_data["transfer_code"]
-
             except PaystackTransferError as exc:
                 logger.error(
                     "Paystack transfer failed for withdrawal %d: %s",
@@ -393,7 +393,24 @@ async def process_withdrawal(
                 )
             )
 
-    # Update status and reviewer
+    # Update status and reviewer atomically to prevent concurrent race transitions
+    stmt = (
+        update(Withdrawal)
+        .where(Withdrawal.id == withdrawal_id, Withdrawal.status == current_status)
+        .values(
+            status=target_status,
+            reviewed_by=current_user.id,
+            external_payout_idempotency_key=withdrawal.external_payout_idempotency_key,
+        )
+    )
+    upd_res = await db.execute(stmt)
+    if upd_res.rowcount == 0:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Withdrawal status was updated concurrently by another operation.",
+        )
+
     withdrawal.status = target_status
     withdrawal.reviewed_by = current_user.id
     
@@ -541,7 +558,7 @@ class CompanyProfileModel(BaseModel):
     phone: str = "+233(0)546606807"
     address: str = "Remote"
     website_url: str = "https://titancode.tech"
-    payment_redirect_url: str = "https://titancode.com/payments/complete"
+    payment_redirect_url: str = "https://titancode.tech/payments/complete"
     email_from_name: str = "TitanCode Technologies"
     email_signature: str = "— TitanCode Finance Team"
     socials: SocialsModel = SocialsModel()
@@ -554,7 +571,7 @@ class CompanyProfileModel(BaseModel):
 
 class FinancialSettingsModel(BaseModel):
     company_name: str = "TitanCode Technologies Inc."
-    support_email: str = "support@titancode.agency"
+    support_email: str = "support@titancode.tech"
     currency: str = "USD"
     timezone: str = "UTC"
     split_model: str = "three_tier_60_15_25"  # "standard_70_30" | "three_tier_60_15_25" | "custom"
@@ -600,7 +617,7 @@ _DEFAULT_PRICING_TIERS = [
 
 _DEFAULT_SETTINGS = {
     "company_name": "TitanCode Technologies Inc.",
-    "support_email": "support@titancode.agency",
+    "support_email": "support@titancode.tech",
     "currency": "USD",
     "timezone": "UTC",
     "split_model": "three_tier_60_15_25",
@@ -626,7 +643,7 @@ _DEFAULT_SETTINGS = {
         "phone": "+233(0)546606807",
         "address": "Remote",
         "website_url": "https://titancode.tech",
-        "payment_redirect_url": "https://titancode.com/payments/complete",
+        "payment_redirect_url": "https://titancode.tech/payments/complete",
         "email_from_name": "TitanCode Technologies",
         "email_signature": "— TitanCode Finance Team",
         "socials": {"linkedin": "", "twitter": "", "instagram": "", "tiktok": "", "github": ""},

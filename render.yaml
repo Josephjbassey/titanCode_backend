@@ -20,7 +20,7 @@ services:
       - key: AUTO_SEED_DEFAULT_ADMIN
         value: "true"
       - key: FIRST_SUPERUSER
-        value: admin@titancode.com
+        value: admin@titancode.tech
       - key: FIRST_SUPERUSER_PASSWORD
         sync: false # Set in Render dashboard (e.g. YourSecurePassword2026!)
       - key: SECRET_KEY

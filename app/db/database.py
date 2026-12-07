@@ -18,10 +18,17 @@ from app.core.config import settings
 # ── Async Engine ────────────────────────────────────────────────────────
 # The engine manages the connection pool to the PostgreSQL database.
 # `echo=False` disables SQL query logging (set to True for debugging).
+_engine_kwargs: dict = {
+    "echo": False,
+    "future": True,
+    "pool_pre_ping": True,
+}
+if not settings.DATABASE_URL.startswith("sqlite"):
+    _engine_kwargs["pool_recycle"] = 300
+
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=False,
-    future=True,
+    **_engine_kwargs,
 )
 
 # ── Session Factory ─────────────────────────────────────────────────────

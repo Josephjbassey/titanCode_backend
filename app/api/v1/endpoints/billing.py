@@ -86,7 +86,7 @@ async def _initialize_paystack_payment(*, amount: Decimal, email: str, metadata:
     return auth_url
 
 
-async def _initialize_flutterwave_payment(*, amount: Decimal, email: str, metadata: dict[str, Any], payment_redirect_url: str = "https://titancode.com/payments/complete") -> str:
+async def _initialize_flutterwave_payment(*, amount: Decimal, email: str, metadata: dict[str, Any], payment_redirect_url: str = "https://titancode.tech/payments/complete") -> str:
     if not settings.FLUTTERWAVE_SECRET_KEY:
         raise HTTPException(status_code=500, detail="Flutterwave secret key is not configured")
 
@@ -147,7 +147,7 @@ async def generate_invoice(
 
     active_settings = await _get_active_settings()
     company_profile = active_settings.get("company_profile", {})
-    payment_redirect_url = company_profile.get("payment_redirect_url", "https://titancode.com/payments/complete")
+    payment_redirect_url = company_profile.get("payment_redirect_url", "https://titancode.tech/payments/complete")
     email_signature = company_profile.get("email_signature", "— TitanCode Finance Team")
 
     if body.payment_method == "paystack":

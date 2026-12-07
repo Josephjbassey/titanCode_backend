@@ -60,6 +60,21 @@ def _mock_background_transports(monkeypatch):
     monkeypatch.setattr("app.api.v1.endpoints.financials.enqueue_websocket_task", lambda *args, **kwargs: None)
     monkeypatch.setattr("app.api.v1.endpoints.financials.enqueue_email_task", lambda *args, **kwargs: None)
     monkeypatch.setattr("app.core.notifications.manager.send_personal_message", AsyncMock(return_value=None))
+    try:
+        from app.services.paystack_transfer_service import PaystackTransferService
+        import uuid as _uuid
+        monkeypatch.setattr(
+            PaystackTransferService,
+            "initiate_transfer",
+            AsyncMock(side_effect=lambda *args, **kwargs: {"transfer_code": f"TRF_{_uuid.uuid4().hex[:12]}", "status": "success"}),
+        )
+        monkeypatch.setattr(
+            PaystackTransferService,
+            "get_or_create_recipient_from_bank_info",
+            AsyncMock(side_effect=lambda *args, **kwargs: f"RCP_{_uuid.uuid4().hex[:12]}"),
+        )
+    except Exception:
+        pass
 
 # ── Separate test engine ───────────────────────────────────────────────
 # NullPool disables connection pooling — each request gets a fresh
@@ -89,7 +104,34 @@ def create_test_tables():
         async with test_engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
 
-    _asyncio.get_event_loop().run_until_complete(_create()) if _asyncio.get_event_loop().is_running() else _asyncio.run(_create())
+        import bcrypt as _bcrypt
+        pw_hash = _bcrypt.hashpw(settings.FIRST_SUPERUSER_PASSWORD.encode(), _bcrypt.gensalt()).decode()
+        async with TestSessionLocal() as session:
+            admin_emails = {settings.FIRST_SUPERUSER, "admin@titancode.com"}
+            for email in admin_emails:
+                existing = (await session.execute(
+                    select(User).where(User.email == email)
+                )).scalars().first()
+                if not existing:
+                    session.add(
+                        User(
+                            full_name="TitanCode Admin",
+                            email=email,
+                            password_hash=pw_hash,
+                            role="CEO",
+                            status="approved",
+                        )
+                    )
+            await session.commit()
+
+    try:
+        loop = _asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop and loop.is_running():
+        loop.run_until_complete(_create())
+    else:
+        _asyncio.run(_create())
     yield
 
 

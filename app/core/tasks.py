@@ -232,16 +232,6 @@ def send_websocket_notification(self, user_id: int, message: Dict[str, Any]) -> 
             return False
 
 
-@celery_app.task(name="process_withdrawal_background")
-def process_withdrawal_background(withdrawal_id: int):
-    """Placeholder financial background task."""
-    logger.info(f"Background processing for withdrawal ID: {withdrawal_id}")
-    import time
-    time.sleep(2)
-    logger.info(f"Withdrawal {withdrawal_id} processing finalized successfully.")
-    return True
-
-
 def enqueue_email_task(
     recipient_email: str,
     subject: str,
