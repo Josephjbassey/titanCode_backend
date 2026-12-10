@@ -5,7 +5,9 @@ This module manages the corporate treasury (Company Wallet) and user payouts.
 It implements a secure withdrawal workflow with status tracking.
 """
 
+import copy
 import json
+import time
 import uuid
 import logging
 import httpx
@@ -658,13 +660,34 @@ _SETTINGS_CACHE = dict(_DEFAULT_SETTINGS)
 SETTINGS_REDIS_KEY = "titancode:financial_settings"
 
 
+# Settings are read on every payout and settings page load. Each uncached read
+# opens a Redis connection (several billable commands), so keep the last value
+# in-process for a short time. Updates through PUT /settings refresh it at once;
+# a change made by another process shows up within the TTL.
+_SETTINGS_LOCAL_TTL_SECONDS = 60.0
+_settings_local: tuple[float, dict] | None = None
+
+
+def reset_settings_cache() -> None:
+    """Forget the in-process copy of the settings (used by tests)."""
+    global _settings_local
+    _settings_local = None
+
+
 async def _get_active_settings() -> dict:
+    global _settings_local
+    now = time.monotonic()
+    if _settings_local is not None and _settings_local[0] > now:
+        return copy.deepcopy(_settings_local[1])
     try:
         redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)
-        raw = await redis.get(SETTINGS_REDIS_KEY)
-        await redis.aclose()
-        if raw:
-            return json.loads(raw)
+        try:
+            raw = await redis.get(SETTINGS_REDIS_KEY)
+        finally:
+            await redis.aclose()
+        value = json.loads(raw) if raw else dict(_SETTINGS_CACHE)
+        _settings_local = (now + _SETTINGS_LOCAL_TTL_SECONDS, value)
+        return copy.deepcopy(value)
     except Exception:
         pass
     return dict(_SETTINGS_CACHE)
@@ -700,6 +723,8 @@ async def update_financial_settings(
 
     updated_dict = payload.model_dump()
     _SETTINGS_CACHE.update(updated_dict)
+    global _settings_local
+    _settings_local = (time.monotonic() + _SETTINGS_LOCAL_TTL_SECONDS, copy.deepcopy(updated_dict))
 
     try:
         redis = Redis.from_url(settings.REDIS_URL, decode_responses=True)

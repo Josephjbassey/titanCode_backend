@@ -14,7 +14,7 @@ from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
 from app.core.celery_app import celery_app
-from app.core.tasks import record_dead_letter
+from app.core.tasks import record_dead_letter, celery_worker_enabled, schedule_background
 from app.db.database import AsyncSessionLocal
 from app.db.models import Project, User, Wallet, Transaction, PayoutInvoice
 from app.services.financial_integrity import ensure_transaction_recorded, reconcile_wallet_ledgers
@@ -315,6 +315,48 @@ async def _process_payout_calculation_async(
             # If ANYTHING went wrong, the entire session is rolled back automatically.
             logger.error(f"Financial Engine: CRITICAL FAIL on Project {project_id}. Transaction rolled back.")
             raise
+
+
+# Payout retries wait longer than notifications: a failure here is usually a
+# slow or briefly unavailable database (e.g. a cold free-tier Postgres).
+PAYOUT_MAX_ATTEMPTS = 3
+PAYOUT_BASE_DELAY_SECONDS = 5.0  # waits 5s, then 10s
+
+
+def enqueue_payout(
+    project_id: int,
+    idempotency_key: str | None = None,
+    externally_triggered: bool = False,
+) -> None:
+    """Start the payout calculation for a completed project without blocking the caller.
+
+    Use this instead of process_payout_calculation.delay(). With a Celery worker
+    it queues the task as before. Without one (the default, START_CELERY_WORKER=false)
+    it runs as an asyncio task on its own database session, so a slow or failed
+    payout can never stall or fail the request that triggered it, and nothing
+    touches Redis. Failures are retried (bounded) and then logged. This is safe
+    to retry and to call twice because the payout itself is idempotent: it exits
+    early if an invoice already exists for the project.
+    """
+    if celery_worker_enabled():
+        process_payout_calculation.delay(
+            project_id,
+            idempotency_key=idempotency_key,
+            externally_triggered=externally_triggered,
+        )
+        return
+
+    schedule_background(
+        "process_payout_calculation",
+        lambda: _process_payout_calculation_async(
+            project_id,
+            idempotency_key=idempotency_key,
+            externally_triggered=externally_triggered,
+        ),
+        max_attempts=PAYOUT_MAX_ATTEMPTS,
+        base_delay=PAYOUT_BASE_DELAY_SECONDS,
+        log_context={"project_id": project_id},
+    )
 
 
 @celery_app.task(name="run_daily_financial_reconciliation")

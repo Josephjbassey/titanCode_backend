@@ -29,7 +29,7 @@ from app.services.project_service import ProjectService
 from app.services.integration_service import IntegrationService
 from app.core.notifications import manager as notification_manager
 from app.core.email import send_email
-from app.tasks.financials import process_payout_calculation
+from app.tasks.financials import enqueue_payout
 
 logger = logging.getLogger(__name__)
 
@@ -168,7 +168,7 @@ async def update_project(
     
     # Step 5: Trigger Background Payout Task (Constraint #2 compliance) & Slack Notification
     if trigger_payout:
-        process_payout_calculation.delay(project.id)
+        enqueue_payout(project.id)
         slack_message = (
             f"🚀 *Project Completed:* {project.name}\n"
             f"*Budget:* ${float(project.budget):,.2f} USD\n"

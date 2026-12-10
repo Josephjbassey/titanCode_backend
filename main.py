@@ -29,6 +29,7 @@ from redis.asyncio import Redis
 
 from app.core.config import settings
 from app.core import security
+from app.core.tasks import drain_background_tasks
 from app.core.logging_config import setup_logging
 from app.core.rate_limiter import limiter, rate_limit_exceeded_handler
 from app.core.middleware import RequestLoggingMiddleware, SecurityHeadersMiddleware
@@ -162,6 +163,8 @@ async def lifespan(app: FastAPI):
     yield  # ← Application runs here, handling requests
 
     # ── Shutdown ────────────────────────────────────────────────────
+    # Give in-flight background work (payouts, emails, notifications) a moment to finish.
+    await drain_background_tasks(timeout=10)
     await close_redis_client()
     await engine.dispose()
 

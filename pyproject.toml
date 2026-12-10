@@ -6,4 +6,5 @@ markers = [
   "unit: fast unit tests (sqlite/mocked)",
   "integration: tests requiring postgres/redis or external services",
   "e2e: full-stack tests via docker-compose",
+  "real_background: exercises the real in-process background helpers (not mocked by conftest)",
 ]

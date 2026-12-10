@@ -4,6 +4,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.tasks import drain_background_tasks
 from app.db.models import Project, User
 
 
@@ -48,7 +49,7 @@ async def test_update_project_status_uses_project_name_field_safely(
     sent_emails = []
     payout_triggers = []
 
-    async def fake_send_personal_message(user_id: int, message: dict):
+    async def fake_send_personal_message(user_id: int, message: dict, **_kwargs):
         sent_notifications.append({"user_id": user_id, "message": message})
 
     async def fake_send_email(recipient_email: str, subject: str, body: str, html_content: str | None = None):
@@ -70,7 +71,7 @@ async def test_update_project_status_uses_project_name_field_safely(
         fake_send_personal_message,
     )
     monkeypatch.setattr("app.api.v1.endpoints.projects.send_email", fake_send_email)
-    monkeypatch.setattr("app.api.v1.endpoints.projects.process_payout_calculation.delay", fake_delay)
+    monkeypatch.setattr("app.api.v1.endpoints.projects.enqueue_payout", fake_delay)
 
     response = await client.put(
         f"/api/v1/projects/update?project_id={project.id}",
@@ -79,6 +80,7 @@ async def test_update_project_status_uses_project_name_field_safely(
     )
 
     assert response.status_code == 200, response.text
+    await drain_background_tasks()
     payload = response.json()
     assert payload["id"] == project.id
     assert payload["status"] == "completed"

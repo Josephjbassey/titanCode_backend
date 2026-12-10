@@ -53,10 +53,17 @@ celery_app.conf.task_eager_propagates = True
 
 
 @pytest.fixture(autouse=True)
-def _mock_background_transports(monkeypatch):
+def _mock_background_transports(monkeypatch, request):
     """Ensure tests run hermetically without contacting external mail/websocket/redis services."""
-    monkeypatch.setattr("app.core.tasks.enqueue_websocket_task", lambda *args, **kwargs: None)
-    monkeypatch.setattr("app.core.tasks.enqueue_email_task", lambda *args, **kwargs: None)
+    # Tests marked real_background exercise the real enqueue helpers in app.core.tasks.
+    if request.node.get_closest_marker("real_background") is None:
+        monkeypatch.setattr("app.core.tasks.enqueue_websocket_task", lambda *args, **kwargs: None)
+        monkeypatch.setattr("app.core.tasks.enqueue_email_task", lambda *args, **kwargs: None)
+    # In-process caches must not leak between tests.
+    from app.core import security as _security
+    from app.api.v1.endpoints import financials as _financials
+    _security.clear_revocation_cache()
+    _financials.reset_settings_cache()
     monkeypatch.setattr("app.api.v1.endpoints.financials.enqueue_websocket_task", lambda *args, **kwargs: None)
     monkeypatch.setattr("app.api.v1.endpoints.financials.enqueue_email_task", lambda *args, **kwargs: None)
     monkeypatch.setattr("app.core.notifications.manager.send_personal_message", AsyncMock(return_value=None))
