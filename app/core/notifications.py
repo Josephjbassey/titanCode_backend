@@ -118,7 +118,9 @@ class ConnectionManager:
 
         logger.info(f"User {user_id} disconnected.")
 
-    async def send_personal_message(self, user_id: int, message: Dict[str, Any]) -> None:
+    async def send_personal_message(
+        self, user_id: int, message: Dict[str, Any], raise_on_failure: bool = False
+    ) -> None:
         """
         Send a JSON message to all of a specific user's connections.
 
@@ -134,8 +136,11 @@ class ConnectionManager:
                          "title": "Short title",
                          "message": "Detailed description",
                      }
+            raise_on_failure: When True, re-raise if the Redis publish fails so a
+                     caller (the background retry helper) can retry. The default
+                     keeps the old behaviour: log a warning and carry on.
         """
-        await self._publish_personal_message(user_id, message)
+        await self._publish_personal_message(user_id, message, raise_on_failure=raise_on_failure)
 
     async def broadcast(self, message: Dict[str, Any]) -> None:
         """
@@ -159,7 +164,9 @@ class ConnectionManager:
                 return
             self._listener_task = asyncio.create_task(self._listen_for_messages())
 
-    async def _publish_personal_message(self, user_id: int, message: Dict[str, Any]) -> None:
+    async def _publish_personal_message(
+        self, user_id: int, message: Dict[str, Any], raise_on_failure: bool = False
+    ) -> None:
         payload = json.dumps({"user_id": user_id, "message": message})
         try:
             await self.redis.publish("notifications:personal", payload)
@@ -169,6 +176,8 @@ class ConnectionManager:
                 await self.redis.publish("notifications:personal", payload)
             except Exception as e:
                 logger.warning(f"Failed to publish notification to redis: {e}")
+                if raise_on_failure:
+                    raise
 
 
     async def _deliver_local_message(self, user_id: int, message: Dict[str, Any]) -> None:

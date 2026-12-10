@@ -80,8 +80,9 @@ class WebhookService:
                     )
             
             # TRIGGER FINANCIAL ENGINE
-            from app.tasks.financials import process_payout_calculation
-            process_payout_calculation.delay(project_id=project_id)
+            # Runs in the background so the webhook returns fast; the payout is idempotent.
+            from app.tasks.financials import enqueue_payout
+            enqueue_payout(project_id)
             
         except IntegrityError:
             await db.rollback()

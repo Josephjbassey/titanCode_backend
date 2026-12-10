@@ -6,7 +6,7 @@ from app.db.models import Project, User, project_members
 from app.schemas.project import ProjectCreate, ProjectUpdate, ProjectRequest
 from app.core.security import get_password_hash
 from app.core.tasks import enqueue_email_task, enqueue_websocket_task
-from app.tasks.financials import process_payout_calculation
+from app.tasks.financials import enqueue_payout
 from app.core.email import send_email
 
 class ProjectService:
@@ -43,7 +43,7 @@ class ProjectService:
         await db.refresh(project, attribute_names=["members"])
 
         if trigger_payout:
-            process_payout_calculation.delay(project.id)
+            enqueue_payout(project.id)
 
         if project_in.status and project.client_id:
             await ProjectService._notify_status_change(db, project)

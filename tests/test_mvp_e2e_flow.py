@@ -18,7 +18,7 @@ async def test_mvp_lead_to_paid_invoice_updates_dashboard_revenue(client, admin_
     monkeypatch.setattr("app.api.v1.endpoints.billing._initialize_paystack_payment", _fake_init_paystack_payment)
     monkeypatch.setattr("app.api.v1.endpoints.billing.enqueue_email_task", lambda *args, **kwargs: None)
 
-    monkeypatch.setattr("app.tasks.financials.process_payout_calculation.delay", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.tasks.financials.enqueue_payout", lambda *args, **kwargs: None)
 
     lead_payload = {
         "name": "E2E Client",

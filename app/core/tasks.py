@@ -9,7 +9,7 @@ import asyncio
 import logging
 import threading
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 from celery.exceptions import MaxRetriesExceededError
 
@@ -57,6 +57,137 @@ def dispatch_task(task, *args, **kwargs) -> None:
 EMAIL_MAX_RETRIES = 5
 WEBSOCKET_MAX_RETRIES = 5
 MAX_RETRY_DELAY_SECONDS = 300
+
+# ── In-process background execution (no Celery worker, no Redis broker) ──
+# Used when START_CELERY_WORKER=false (the free-tier default). Work runs as an
+# asyncio task on the web process's event loop, so nothing polls Redis.
+BACKGROUND_MAX_ATTEMPTS = 3
+BACKGROUND_BASE_DELAY_SECONDS = 1.0  # waits 1s, then 2s between 3 attempts
+
+# Strong references so pending background tasks are not garbage collected.
+_background_tasks: set = set()
+
+
+async def run_with_retries(
+    task_name: str,
+    factory: Callable[[], Awaitable[Any]],
+    *,
+    max_attempts: Optional[int] = None,
+    base_delay: Optional[float] = None,
+    log_context: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Await factory() up to max_attempts times with exponential backoff.
+
+    Returns True on success. After the last failed attempt the failure is
+    logged at ERROR level and False is returned (this function never raises,
+    except for cancellation). Do not put secrets or message bodies in log_context.
+    """
+    attempts = max(1, BACKGROUND_MAX_ATTEMPTS if max_attempts is None else max_attempts)
+    delay_base = BACKGROUND_BASE_DELAY_SECONDS if base_delay is None else base_delay
+    context = dict(log_context or {})
+
+    for attempt in range(1, attempts + 1):
+        try:
+            await factory()
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if attempt >= attempts:
+                logger.error(
+                    "Background task failed permanently after %s attempts: %s",
+                    attempts,
+                    task_name,
+                    exc_info=True,
+                    extra={"task_name": task_name, "attempts": attempts, "error": str(exc), **context},
+                )
+                return False
+            delay = min(delay_base * (2 ** (attempt - 1)), MAX_RETRY_DELAY_SECONDS)
+            logger.warning(
+                "Background task failed, retrying: %s",
+                task_name,
+                extra={
+                    "task_name": task_name,
+                    "attempt": attempt,
+                    "max_attempts": attempts,
+                    "retry_in_seconds": delay,
+                    "error": str(exc),
+                    **context,
+                },
+            )
+            await asyncio.sleep(delay)
+    return False  # pragma: no cover - the loop always returns
+
+
+def schedule_background(
+    task_name: str,
+    factory: Callable[[], Awaitable[Any]],
+    *,
+    max_attempts: Optional[int] = None,
+    base_delay: Optional[float] = None,
+    log_context: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Run factory() in the background with bounded retries and return immediately.
+
+    Inside a running event loop (every FastAPI endpoint) this is an asyncio
+    task, so the caller is never blocked. With no running loop (for example a
+    sync script) a short-lived daemon thread with its own loop is used.
+    """
+
+    def _make():
+        return run_with_retries(
+            task_name,
+            factory,
+            max_attempts=max_attempts,
+            base_delay=base_delay,
+            log_context=log_context,
+        )
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        threading.Thread(
+            target=lambda: asyncio.run(_make()),
+            daemon=True,
+            name=f"titancode-{task_name}",
+        ).start()
+        return
+
+    task = loop.create_task(_make(), name=f"titancode-{task_name}")
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+async def drain_background_tasks(timeout: float = 10.0) -> None:
+    """Wait (up to timeout seconds) for in-flight background tasks; used on shutdown and in tests."""
+    pending = {t for t in _background_tasks if not t.done()}
+    if not pending:
+        return
+    await asyncio.wait(pending, timeout=timeout)
+
+
+async def _deliver_email(
+    recipient_email: str,
+    subject: str,
+    body: str,
+    html_content: Optional[str] = None,
+) -> None:
+    """Send one email; raise on failure so the caller can retry."""
+    sent = await send_email(
+        recipient_email=recipient_email,
+        subject=subject,
+        body=body,
+        html_content=html_content,
+    )
+    if not sent:
+        raise RuntimeError("Email provider returned unsuccessful status")
+
+
+async def _deliver_websocket(user_id: int, message: Dict[str, Any]) -> None:
+    """Publish one websocket notification; raise on failure so the caller can retry."""
+    await notification_manager.send_personal_message(
+        user_id=user_id, message=message, raise_on_failure=True
+    )
 
 
 def _run_async(coro):
@@ -238,15 +369,26 @@ def enqueue_email_task(
     body: str,
     html_content: Optional[str] = None,
 ) -> None:
-    """Enqueue email task without blocking API responses."""
+    """Send an email without blocking the API response.
+
+    With a Celery worker: queue the Celery task. Without one (default): run in
+    the background in-process, retrying up to BACKGROUND_MAX_ATTEMPTS times.
+    """
     try:
-        dispatch_task(
-            send_async_email,
-            recipient_email=recipient_email,
-            subject=subject,
-            body=body,
-            html_content=html_content,
-        )
+        if celery_worker_enabled():
+            dispatch_task(
+                send_async_email,
+                recipient_email=recipient_email,
+                subject=subject,
+                body=body,
+                html_content=html_content,
+            )
+        else:
+            schedule_background(
+                "send_async_email",
+                lambda: _deliver_email(recipient_email, subject, body, html_content),
+                log_context={"recipient_email": recipient_email, "subject": subject},
+            )
     except Exception:
         logger.exception(
             "Failed to enqueue email task",
@@ -255,8 +397,15 @@ def enqueue_email_task(
 
 
 def enqueue_websocket_task(user_id: int, message: Dict[str, Any]) -> None:
-    """Enqueue websocket task without blocking API responses."""
+    """Push a websocket notification without blocking the API response (same modes as enqueue_email_task)."""
     try:
-        dispatch_task(send_websocket_notification, user_id=user_id, message=message)
+        if celery_worker_enabled():
+            dispatch_task(send_websocket_notification, user_id=user_id, message=message)
+        else:
+            schedule_background(
+                "send_websocket_notification",
+                lambda: _deliver_websocket(user_id, message),
+                log_context={"user_id": user_id},
+            )
     except Exception:
         logger.exception("Failed to enqueue websocket task", extra={"user_id": user_id})

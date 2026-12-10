@@ -14,6 +14,7 @@ Usage:
     from app.core.security import create_access_token, create_refresh_token
 """
 
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Union, Optional
 
@@ -218,8 +219,45 @@ def mask_product_api_key(api_key: str) -> str:
 
 
 # ── Token Revocation (Redis Blacklist) ────────────────────────────────
+# is_token_revoked() runs on EVERY authenticated request (get_current_user), and
+# every Redis lookup costs several billable commands on a metered Redis (new
+# connection handshake + EXISTS). To keep that cheap we keep a small in-process
+# cache:
+#   * tokens revoked by this process are remembered (and honoured even if Redis
+#     is briefly unreachable);
+#   * a "not revoked" answer from Redis is trusted for REVOCATION_CACHE_TTL_SECONDS.
+# Trade-off: a token revoked by a DIFFERENT process (only possible with more than
+# one web worker) can still be accepted for up to that many seconds. With the
+# default single worker (WEB_CONCURRENCY=1) revocation is immediate.
+REVOCATION_CACHE_TTL_SECONDS = 30.0
+REVOKED_LOCAL_TTL_SECONDS = 300.0
+_REVOCATION_CACHE_MAX_ENTRIES = 5000
+
+_revoked_local: dict[str, float] = {}       # jti -> monotonic time until which "revoked" is remembered
+_not_revoked_until: dict[str, float] = {}   # jti -> monotonic time until which "not revoked" is trusted
+
+
+def _prune_revocation_cache(now: float) -> None:
+    for cache in (_revoked_local, _not_revoked_until):
+        if len(cache) > _REVOCATION_CACHE_MAX_ENTRIES:
+            for key in [k for k, until in cache.items() if until <= now]:
+                cache.pop(key, None)
+            if len(cache) > _REVOCATION_CACHE_MAX_ENTRIES:
+                cache.clear()
+
+
+def clear_revocation_cache() -> None:
+    """Forget cached revocation answers (used by tests)."""
+    _revoked_local.clear()
+    _not_revoked_until.clear()
+
+
 async def revoke_token(jti: str, ttl_seconds: int) -> None:
     """Add a token JTI to the Redis revocation blacklist."""
+    now = time.monotonic()
+    _revoked_local[jti] = now + max(1.0, float(ttl_seconds))
+    _not_revoked_until.pop(jti, None)
+    _prune_revocation_cache(now)
     try:
         from redis.asyncio import Redis
         r = Redis.from_url(settings.REDIS_URL, decode_responses=True, socket_connect_timeout=1.5, socket_timeout=1.5)
@@ -232,14 +270,33 @@ async def revoke_token(jti: str, ttl_seconds: int) -> None:
 
 
 async def is_token_revoked(jti: str) -> bool:
-    """Return True if this token JTI has been revoked."""
+    """Return True if this token JTI has been revoked (cached in-process; see note above)."""
+    now = time.monotonic()
+    local_until = _revoked_local.get(jti)
+    if local_until is not None:
+        if local_until > now:
+            return True
+        _revoked_local.pop(jti, None)
+    ok_until = _not_revoked_until.get(jti)
+    if ok_until is not None:
+        if ok_until > now:
+            return False
+        _not_revoked_until.pop(jti, None)
+
     try:
         from redis.asyncio import Redis
         r = Redis.from_url(settings.REDIS_URL, decode_responses=True, socket_connect_timeout=1.5, socket_timeout=1.5)
         try:
-            return bool(await r.exists(f"revoked_token:{jti}"))
+            revoked = bool(await r.exists(f"revoked_token:{jti}"))
         finally:
             await r.aclose()
     except Exception as exc:
         logger.warning("Redis unreachable during is_token_revoked check: %s", exc)
-        return False
+        return False  # fail open as before; do not cache a failed lookup
+
+    if revoked:
+        _revoked_local[jti] = now + REVOKED_LOCAL_TTL_SECONDS
+    else:
+        _not_revoked_until[jti] = now + REVOCATION_CACHE_TTL_SECONDS
+    _prune_revocation_cache(now)
+    return revoked
