@@ -46,6 +46,39 @@ The fastest way to get started is using Docker Compose:
 
 ---
 
+## 🧑‍💻 Local Setup (without Docker)
+
+You need Python 3.11 or newer (3.12 recommended) and a running **PostgreSQL** database. The Alembic migrations use PostgreSQL features, so SQLite will not work for running the app (the automated tests use SQLite on their own).
+
+```bash
+# 1. Create a virtual environment and install dependencies
+python3 -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+# 2. Configure the environment
+cp .env.example .env
+# Edit .env and set at least:
+#   SECRET_KEY                 (generate one: openssl rand -hex 32)
+#   DATABASE_URL               (e.g. postgresql+asyncpg://postgres:<password>@localhost:5432/titancode)
+#   FIRST_SUPERUSER_PASSWORD   (a strong password for the seeded admin)
+
+# 3. Create the database tables
+alembic upgrade head
+
+# 4. Run the API with auto-reload
+uvicorn main:app --reload --port 8000
+```
+
+The API is then at http://localhost:8000 (Swagger UI at `/docs`). `GET /` is a cheap liveness check.
+
+Notes:
+- **Redis is optional** for basic local development. The Celery worker is off by default (`START_CELERY_WORKER=false`); emails and notifications run as FastAPI background tasks. Features that use Redis (OTP codes, token revocation, financial settings, replay protection, `/health/ready`) need `REDIS_URL` to point at a running Redis, for example `docker run -p 6379:6379 redis:7-alpine`.
+- Run the tests with `pytest -q`. They create their own SQLite file (`titancode_test.db`, git-ignored), so no database setup is needed.
+- Before opening a pull request, read [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
 ## 🔐 Authentication & Roles
 
 In development/test environments, the system can bootstrap with a **CEO** account:
@@ -72,12 +105,23 @@ In development/test environments, the system can bootstrap with a **CEO** accoun
    AUTO_SEED_DEFAULT_ADMIN=false
    ```
 
-See `DEPLOYMENT.md` for environment-by-environment guidance.
+See `docs/DEPLOYMENT.md` for environment-by-environment guidance.
 
-### Roles:
-- **CEO / Admin**: Full access to all endpoints (Wallets, Apps, User lists).
-- **Manager**: Can approve applications and view member profiles.
-- **Member**: Access to their own wallet, applications, and profile.
+### Roles
+
+The roles are defined by the `UserRole` enum in `app/core/domain_enums.py`:
+
+| Role | Summary |
+|------|---------|
+| **CEO** | Full access to all endpoints (wallets, applications, users, financials). |
+| **Admin** | Same administrative access as the CEO. |
+| **Manager** | Can approve applications and view member profiles. |
+| **Assistant** | Staff role; currently only used for its payout weight in the profit-split logic. |
+| **Member** | Access to their own wallet, tasks, applications and profile. |
+| **Applicant** | Has applied to join the team; can see their own application status. |
+| **Client** | Can request projects and see their own projects, meetings and invoices. |
+
+Exact permissions are enforced per endpoint, so check the endpoint code in `app/api/v1/endpoints/` before relying on this summary.
 
 ---
 

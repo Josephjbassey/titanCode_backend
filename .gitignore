@@ -20,6 +20,10 @@ __pycache__/
 
 # Database
 *.sqlite3
+*.db
+
+# Local uploads (created by the app and by tests)
+uploads/
 
 # Artifacts
 artifacts/
